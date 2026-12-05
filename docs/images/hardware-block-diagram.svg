@@ -1,0 +1,109 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 656" width="760" height="656" role="img" aria-label="송신과 수신이 같은 시간 기준을 써야 전파시간이 정확하다" font-size="13" font-family="'Segoe UI', 'Apple SD Gothic Neo', 'Malgun Gothic', 'Noto Sans KR', sans-serif">
+  <title>송신과 수신이 같은 시간 기준을 써야 전파시간이 정확하다</title>
+  <defs>
+    <marker id="afe-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#8c959f"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="760" height="656" fill="#ffffff"/>
+  <text x="24" y="30" font-size="15" font-weight="600" fill="#1f2328">송신과 수신이 같은 시간 기준을 써야 전파시간이 정확하다</text>
+
+  <!-- 연결선 -->
+  <g fill="none" stroke="#8c959f" stroke-width="1.25">
+    <path d="M372 104L372 128" marker-end="url(#afe-arrow)"/>
+    <path d="M388 128L388 104" marker-end="url(#afe-arrow)"/>
+    <path d="M154 200L154 232" marker-end="url(#afe-arrow)"/>
+    <path d="M154 288L154 312" marker-end="url(#afe-arrow)"/>
+    <path d="M154 368L154 392" marker-end="url(#afe-arrow)"/>
+    <path d="M154 448L154 472" marker-end="url(#afe-arrow)"/>
+    <path d="M154 528L154 560" marker-end="url(#afe-arrow)"/>
+    <path d="M606 560L606 528" marker-end="url(#afe-arrow)"/>
+    <path d="M606 472L606 448" marker-end="url(#afe-arrow)"/>
+    <path d="M606 392L606 368" marker-end="url(#afe-arrow)"/>
+    <path d="M606 312L606 288" marker-end="url(#afe-arrow)"/>
+    <path d="M606 232L606 200" marker-end="url(#afe-arrow)"/>
+    <path d="M308 340L284 340" marker-end="url(#afe-arrow)"/>
+    <path d="M452 420L476 420" marker-end="url(#afe-arrow)"/>
+  </g>
+
+  <!-- 앱 -->
+  <g>
+    <rect x="228" y="48" width="304" height="56" rx="8" fill="none" stroke="#8c959f" stroke-width="1.25"/>
+    <text x="380" y="72" text-anchor="middle" font-weight="600" fill="#1f2328">앱 · 태블릿 또는 PC</text>
+    <text x="380" y="88" text-anchor="middle" font-size="11.5" fill="#59636e">파형 표시, 두께·음속 계산, 측정 기록</text>
+  </g>
+  <text x="362" y="120" text-anchor="end" font-size="11.5" fill="#59636e">명령</text>
+  <text x="398" y="120" font-size="11.5" fill="#59636e">측정 데이터 (USB · BLE)</text>
+
+  <!-- 제어부 -->
+  <g>
+    <rect x="24" y="128" width="712" height="72" rx="8" fill="#2f6fde" fill-opacity="0.12" stroke="#2f6fde" stroke-width="2"/>
+    <text x="40" y="152" font-weight="600" fill="#1f2328">제어부 · MCU 또는 FPGA</text>
+    <text x="40" y="168" font-size="11.5" fill="#1f2328">송신 트리거와 ADC 샘플 클록을 같은 타이머에서 만든다. 전파시간의 시간 기준이다.</text>
+    <text x="40" y="184" font-size="11.5" fill="#59636e">이득 설정, 파형 평균·버퍼링, 앱으로 전송</text>
+  </g>
+  <text x="166" y="221" font-size="11.5" fill="#59636e">송신 트리거</text>
+  <text x="618" y="221" font-size="11.5" fill="#59636e">샘플 데이터</text>
+
+  <!-- 송신 경로 -->
+  <g>
+    <rect x="24" y="232" width="260" height="56" rx="8" fill="none" stroke="#8c959f" stroke-width="1.25"/>
+    <text x="40" y="256" font-weight="600" fill="#1f2328">게이트 드라이버</text>
+    <text x="40" y="272" font-size="11.5" fill="#59636e">로직 신호로 고전압 스위치를 구동</text>
+  </g>
+  <g>
+    <rect x="24" y="312" width="260" height="56" rx="8" fill="none" stroke="#8c959f" stroke-width="1.25"/>
+    <text x="40" y="336" font-weight="600" fill="#1f2328">고전압 펄서</text>
+    <text x="40" y="352" font-size="11.5" fill="#59636e">짧은 구형파 고전압 펄스를 생성</text>
+  </g>
+  <g>
+    <rect x="24" y="392" width="260" height="56" rx="8" fill="none" stroke="#8c959f" stroke-width="1.25"/>
+    <text x="40" y="416" font-weight="600" fill="#1f2328">댐핑 · 정합 회로</text>
+    <text x="40" y="432" font-size="11.5" fill="#59636e">잔류 진동(링잉)을 줄여 펄스를 짧게</text>
+  </g>
+  <g>
+    <rect x="24" y="472" width="260" height="56" rx="8" fill="none" stroke="#8c959f" stroke-width="1.25"/>
+    <text x="40" y="496" font-weight="600" fill="#1f2328">송신 트랜스듀서</text>
+    <text x="40" y="512" font-size="11.5" fill="#59636e">전기 펄스를 탄성파로 변환</text>
+  </g>
+
+  <!-- 수신 경로 -->
+  <g>
+    <rect x="476" y="232" width="260" height="56" rx="8" fill="none" stroke="#8c959f" stroke-width="1.25"/>
+    <text x="492" y="256" font-weight="600" fill="#1f2328">A/D 변환기(ADC)</text>
+    <text x="492" y="272" font-size="11.5" fill="#59636e">수신 파형 전체를 디지털로 기록</text>
+  </g>
+  <g>
+    <rect x="476" y="312" width="260" height="56" rx="8" fill="none" stroke="#8c959f" stroke-width="1.25"/>
+    <text x="492" y="336" font-weight="600" fill="#1f2328">대역통과 필터 · 가변이득 증폭기</text>
+    <text x="492" y="352" font-size="11.5" fill="#59636e">대역 밖 잡음 제거, 깊이에 따라 이득 증가</text>
+  </g>
+  <g>
+    <rect x="476" y="392" width="260" height="56" rx="8" fill="none" stroke="#8c959f" stroke-width="1.25"/>
+    <text x="492" y="416" font-weight="600" fill="#1f2328">보호 회로 · 저잡음 증폭기(LNA)</text>
+    <text x="492" y="432" font-size="11.5" fill="#59636e">송신 고전압 차단, 초단 증폭</text>
+  </g>
+  <g>
+    <rect x="476" y="472" width="260" height="56" rx="8" fill="none" stroke="#8c959f" stroke-width="1.25"/>
+    <text x="492" y="496" font-weight="600" fill="#1f2328">수신 트랜스듀서</text>
+    <text x="492" y="512" font-size="11.5" fill="#59636e">되돌아온 탄성파를 전압으로 변환</text>
+  </g>
+
+  <!-- 전원부 -->
+  <g>
+    <rect x="308" y="312" width="144" height="136" rx="8" fill="none" stroke="#8c959f" stroke-width="1.25"/>
+    <text x="380" y="340" text-anchor="middle" font-weight="600" fill="#1f2328">전원부</text>
+    <text x="380" y="368" text-anchor="middle" font-size="11.5" fill="#59636e">Li-ion 배터리</text>
+    <text x="380" y="388" text-anchor="middle" font-size="11.5" fill="#59636e">고전압 부스트</text>
+    <text x="380" y="408" text-anchor="middle" font-size="11.5" fill="#59636e">저잡음 아날로그 레일</text>
+  </g>
+
+  <!-- 벽체 -->
+  <g>
+    <rect x="24" y="560" width="712" height="72" rx="8" fill="#f1f3f5" stroke="#8c959f" stroke-width="1.25"/>
+    <text x="40" y="584" font-weight="600" fill="#1f2328">콘크리트 벽체</text>
+    <text x="40" y="600" font-size="11.5" fill="#59636e">송신파가 내부를 지나 반대면에서 반사되어 돌아온다.</text>
+    <text x="40" y="616" font-size="11.5" fill="#59636e">돌아온 신호는 매우 약해 수신단의 잡음과 이득이 성능을 좌우한다.</text>
+  </g>
+</svg>

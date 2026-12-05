@@ -1,0 +1,85 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 672" width="760" height="672" role="img" aria-label="앞의 다섯 단계는 장치 없이 진행하고, 실제 장치는 마지막 단계에서 붙인다" font-size="13" font-family="'Segoe UI', 'Apple SD Gothic Neo', 'Malgun Gothic', 'Noto Sans KR', sans-serif">
+  <title>앞의 다섯 단계는 장치 없이 진행하고, 실제 장치는 마지막 단계에서 붙인다</title>
+  <rect x="0" y="0" width="760" height="672" fill="#ffffff"/>
+  <text x="24" y="30" font-size="15" font-weight="600" fill="#1f2328">앞의 다섯 단계는 장치 없이 진행하고, 실제 장치는 마지막 단계에서 붙인다</text>
+
+  <!-- 세로 줄, 단계 원, 관문 표식 -->
+  <g stroke="#8c959f" stroke-width="1.25" fill="none">
+    <line x1="60" y1="100" x2="60" y2="130"/>
+    <path d="M60 130l8 8l-8 8l-8 -8z" fill="#8c959f"/>
+    <circle cx="60" cy="88" r="12"/>
+    <line x1="60" y1="146" x2="60" y2="176"/>
+
+    <line x1="60" y1="200" x2="60" y2="230"/>
+    <path d="M60 230l8 8l-8 8l-8 -8z" fill="#8c959f"/>
+    <circle cx="60" cy="188" r="12"/>
+    <line x1="60" y1="246" x2="60" y2="276"/>
+
+    <line x1="60" y1="300" x2="60" y2="330"/>
+    <path d="M60 330l8 8l-8 8l-8 -8z" fill="#8c959f"/>
+    <circle cx="60" cy="288" r="12"/>
+    <line x1="60" y1="346" x2="60" y2="376"/>
+
+    <line x1="60" y1="400" x2="60" y2="430"/>
+    <path d="M60 430l8 8l-8 8l-8 -8z" fill="#8c959f"/>
+    <circle cx="60" cy="388" r="12"/>
+    <line x1="60" y1="446" x2="60" y2="476"/>
+
+    <line x1="60" y1="500" x2="60" y2="530"/>
+    <path d="M60 530l8 8l-8 8l-8 -8z" fill="#8c959f"/>
+    <circle cx="60" cy="488" r="12"/>
+    <line x1="60" y1="546" x2="60" y2="576"/>
+
+    <line x1="60" y1="600" x2="60" y2="630"/>
+    <path d="M60 630l8 8l-8 8l-8 -8z" fill="#8c959f"/>
+    <circle cx="60" cy="588" r="12"/>
+  </g>
+
+  <!-- 단계 상자 -->
+  <g fill="none" stroke="#8c959f" stroke-width="1.25">
+    <rect x="92" y="56" width="644" height="64" rx="8"/>
+    <rect x="92" y="156" width="644" height="64" rx="8"/>
+    <rect x="92" y="256" width="644" height="64" rx="8"/>
+    <rect x="92" y="356" width="644" height="64" rx="8"/>
+    <rect x="92" y="456" width="644" height="64" rx="8"/>
+  </g>
+  <rect x="92" y="556" width="644" height="64" rx="8" fill="#2f6fde" fill-opacity="0.12" stroke="#2f6fde" stroke-width="2"/>
+
+  <g>
+    <text x="60" y="92" text-anchor="middle" font-size="11.5" font-weight="600" fill="#1f2328">0</text>
+    <text x="108" y="82" font-weight="600" fill="#1f2328">0단계 · 기술 확인 · 2주</text>
+    <text x="108" y="102" font-size="11.5" fill="#59636e">egui 0.38과 wgpu 30으로 창 띄우기, 한글 글꼴과 입력, 3D 텍스처 계산과 표시, 터치 조작</text>
+    <text x="108" y="142" font-size="11.5" fill="#59636e">관문 · 대상 태블릿에서 네 항목이 동작하고 성능 실측값을 기록했다</text>
+  </g>
+  <g>
+    <text x="60" y="192" text-anchor="middle" font-size="11.5" font-weight="600" fill="#1f2328">1</text>
+    <text x="108" y="182" font-weight="600" fill="#1f2328">1단계 · 오프라인 뷰어 · 4주</text>
+    <text x="108" y="202" font-size="11.5" fill="#59636e">자료형, 프로젝트 파일, BAM과 MIRA 3D 데이터 가져오기, 파형 화면, 한 쌍 두께 산출, 프로토콜 확정</text>
+    <text x="108" y="242" font-size="11.5" fill="#59636e">관문 · Pk266 공개 데이터 회귀 시험을 통과했다</text>
+  </g>
+  <g>
+    <text x="60" y="292" text-anchor="middle" font-size="11.5" font-weight="600" fill="#1f2328">2</text>
+    <text x="108" y="282" font-weight="600" fill="#1f2328">2단계 · 재구성 엔진 · 5주</text>
+    <text x="108" y="302" font-size="11.5" fill="#59636e">시뮬레이터, CPU 재구성, GPU 재구성, 단면 뷰, 자동 음속 교정</text>
+    <text x="108" y="342" font-size="11.5" fill="#59636e">관문 · GPU와 CPU 결과가 일치하고 볼륨당 50 ms 안에 재구성한다</text>
+  </g>
+  <g>
+    <text x="60" y="392" text-anchor="middle" font-size="11.5" font-weight="600" fill="#1f2328">3</text>
+    <text x="108" y="382" font-weight="600" fill="#1f2328">3단계 · 실시간 측정 · 4주</text>
+    <text x="108" y="402" font-size="11.5" fill="#59636e">장치 스레드와 프로토콜, 실시간 화면, 저장과 복구, 오류 처리</text>
+    <text x="108" y="442" font-size="11.5" fill="#59636e">관문 · 시뮬레이터로 8시간 연속 측정해 프레임을 잃지 않았다</text>
+  </g>
+  <g>
+    <text x="60" y="492" text-anchor="middle" font-size="11.5" font-weight="600" fill="#1f2328">4</text>
+    <text x="108" y="482" font-weight="600" fill="#1f2328">4단계 · 맵과 3D · 5주</text>
+    <text x="108" y="502" font-size="11.5" fill="#59636e">맵 화면, 볼륨 합성, 3D 뷰, 두께 지도와 신뢰도 표시</text>
+    <text x="108" y="542" font-size="11.5" fill="#59636e">관문 · 2 × 1 m 맵을 합성하고 3D 뷰가 초당 30장 이상 나온다</text>
+  </g>
+  <g>
+    <text x="60" y="592" text-anchor="middle" font-size="11.5" font-weight="600" fill="#1f2328">5</text>
+    <text x="108" y="582" font-weight="600" fill="#1f2328">5단계 · 분석과 마무리 · 4주</text>
+    <text x="108" y="602" font-size="11.5" fill="#1f2328">판독 도구, PDF 보고서, 다국어, 설치 파일, 실제 장치 연결과 검증</text>
+    <text x="108" y="642" font-size="11.5" fill="#59636e">관문 · 두께를 아는 시편을 실제 장치로 재서 기준 두께와 대조했다</text>
+  </g>
+</svg>

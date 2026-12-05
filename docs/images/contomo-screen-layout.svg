@@ -1,0 +1,99 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 492" width="760" height="492" role="img" aria-label="다섯 화면이 같은 틀을 쓴다: 위쪽 탭, 수치 표시줄, 뷰 영역, 조정 패널" font-size="13" font-family="'Segoe UI', 'Apple SD Gothic Neo', 'Malgun Gothic', 'Noto Sans KR', sans-serif">
+  <title>다섯 화면이 같은 틀을 쓴다: 위쪽 탭, 수치 표시줄, 뷰 영역, 조정 패널</title>
+  <rect x="0" y="0" width="760" height="492" fill="#ffffff"/>
+  <text x="24" y="30" font-size="15" font-weight="600" fill="#1f2328">다섯 화면이 같은 틀을 쓴다: 위쪽 탭, 수치 표시줄, 뷰 영역, 조정 패널</text>
+
+  <!-- 창과 구획 -->
+  <g fill="none" stroke="#8c959f" stroke-width="1.25">
+    <rect x="24" y="48" width="712" height="396" rx="8"/>
+    <line x1="24" y1="84" x2="736" y2="84"/>
+    <line x1="24" y1="116" x2="736" y2="116"/>
+    <line x1="24" y1="412" x2="736" y2="412"/>
+    <line x1="88" y1="116" x2="88" y2="412"/>
+    <line x1="536" y1="116" x2="536" y2="412"/>
+    <line x1="312" y1="116" x2="312" y2="412" stroke="#d0d7de"/>
+    <line x1="88" y1="264" x2="536" y2="264" stroke="#d0d7de"/>
+  </g>
+
+  <!-- 위쪽 탭 -->
+  <g>
+    <text x="44" y="71" font-weight="600" fill="#1f2328">실시간</text>
+    <line x1="44" y1="78" x2="83" y2="78" stroke="#1f2328" stroke-width="2"/>
+    <text x="104" y="71" fill="#59636e">맵</text>
+    <text x="140" y="71" fill="#59636e">파형</text>
+    <text x="188" y="71" fill="#59636e">분석</text>
+    <text x="236" y="71" fill="#59636e">설정</text>
+    <text x="720" y="71" text-anchor="end" font-size="11.5" fill="#59636e">프로젝트 이름 · 장치 상태 · 배터리</text>
+  </g>
+
+  <!-- 수치 표시줄 -->
+  <g>
+    <text x="40" y="105" font-size="11.5" fill="#59636e">진폭 dB</text>
+    <text x="130" y="105" font-size="11.5" fill="#59636e">X · Y · Z mm</text>
+    <text x="260" y="105" font-size="11.5" fill="#59636e">음속 m/s</text>
+    <text x="360" y="105" font-size="11.5" fill="#59636e">이득 dB</text>
+    <text x="450" y="105" font-size="11.5" fill="#59636e">갱신 속도</text>
+    <text x="720" y="105" text-anchor="end" font-weight="600" font-size="11.5" fill="#1f2328">수치 표시줄</text>
+  </g>
+
+  <!-- A-스캔 띠 -->
+  <g>
+    <text x="56" y="138" text-anchor="middle" font-weight="600" font-size="11.5" fill="#1f2328">A-스캔</text>
+    <text x="56" y="154" text-anchor="middle" font-weight="600" font-size="11.5" fill="#1f2328">띠</text>
+    <path d="M56 170L60 184L50 196L66 210L44 224L62 238L52 252L58 266L54 280L56 300L56 400" fill="none" stroke="#8c959f" stroke-width="1.25"/>
+  </g>
+
+  <!-- 뷰 영역 -->
+  <g>
+    <text x="100" y="138" font-weight="600" fill="#1f2328">B-스캔 · X–Z 단면</text>
+    <text x="324" y="138" font-weight="600" fill="#1f2328">D-스캔 · Y–Z 단면</text>
+    <text x="100" y="286" font-weight="600" fill="#1f2328">C-스캔 · X–Y 단면</text>
+    <text x="324" y="286" font-weight="600" fill="#1f2328">3D 뷰</text>
+    <g fill="none" stroke="#8c959f" stroke-width="1">
+      <rect x="360" y="322" width="112" height="66"/>
+      <rect x="388" y="306" width="112" height="66"/>
+      <line x1="360" y1="322" x2="388" y2="306"/>
+      <line x1="472" y1="322" x2="500" y2="306"/>
+      <line x1="360" y1="388" x2="388" y2="372"/>
+      <line x1="472" y1="388" x2="500" y2="372"/>
+    </g>
+  </g>
+
+  <!-- 연동 커서 -->
+  <g stroke="#2f6fde" stroke-width="1.5" stroke-dasharray="5 4" fill="none">
+    <line x1="220" y1="148" x2="220" y2="256"/>
+    <line x1="96" y1="214" x2="304" y2="214"/>
+    <line x1="420" y1="148" x2="420" y2="256"/>
+    <line x1="320" y1="214" x2="528" y2="214"/>
+    <line x1="220" y1="296" x2="220" y2="404"/>
+    <line x1="96" y1="352" x2="304" y2="352"/>
+  </g>
+  <circle cx="436" cy="352" r="4" fill="#2f6fde"/>
+
+  <!-- 조정 패널 -->
+  <g>
+    <text x="552" y="138" font-weight="600" fill="#1f2328">조정 패널</text>
+    <g fill="none" stroke="#d0d7de" stroke-width="1">
+      <rect x="552" y="150" width="168" height="26" rx="4"/>
+      <rect x="552" y="182" width="168" height="26" rx="4"/>
+      <rect x="552" y="214" width="168" height="26" rx="4"/>
+      <rect x="552" y="246" width="168" height="26" rx="4"/>
+      <rect x="552" y="278" width="168" height="26" rx="4"/>
+      <rect x="552" y="346" width="168" height="26" rx="4"/>
+    </g>
+    <text x="564" y="167" font-size="11.5" fill="#1f2328">측정 조건</text>
+    <text x="564" y="199" font-size="11.5" fill="#1f2328">처리 조건</text>
+    <text x="564" y="231" font-size="11.5" fill="#1f2328">표시</text>
+    <text x="564" y="263" font-size="11.5" fill="#1f2328">교정</text>
+    <text x="564" y="295" font-size="11.5" fill="#1f2328">파일과 보고서</text>
+    <text x="552" y="336" font-size="11.5" fill="#59636e">항목 한 줄의 구성</text>
+    <text x="564" y="363" font-size="11.5" fill="#1f2328">음속</text>
+    <text x="708" y="363" text-anchor="end" font-size="11.5" fill="#1f2328">◄  자동  ►</text>
+  </g>
+
+  <!-- 상태줄 -->
+  <text x="40" y="433" font-size="11.5" fill="#59636e">상태줄 · 포화, 접촉 불량, 교정 잔차, 저장 공간 경고</text>
+
+  <text x="24" y="468" font-size="11.5" fill="#59636e">색을 넣은 점선은 커서다. 한 뷰에서 옮기면 다른 뷰와 수치 표시줄이 함께 바뀐다.</text>
+</svg>

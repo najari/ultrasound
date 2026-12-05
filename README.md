@@ -1,6 +1,6 @@
 # ultrasound
 
-초음파를 이용한 콘크리트 벽체 비파괴 측정 조사 자료.
+초음파를 이용한 콘크리트 벽체 비파괴 측정 조사 자료와 측정 소프트웨어 설계.
 
 ## 문서
 
@@ -9,3 +9,25 @@
   - 한쪽 면에서의 두께 측정(펄스-에코, 충격-반향)
   - 하드웨어 설계와 소프트웨어 설계
   - 교정·검증, 관련 표준, 상용 장비, 오픈소스 현황
+- [콘크리트 초음파 토모그래피 소프트웨어 설계 — Rust + egui](docs/contomo-software-design.md)
+  - 기준 제품(ACS MIRA 3D) 소프트웨어의 기능 분석
+  - 아키텍처, 장치 계층과 통신 프로토콜, 데이터 모델과 파일 형식
+  - 신호처리·영상화 엔진, UI 설계, 3D 시각화
+  - 성능 목표, 시험 계획, 개발 단계와 위험 요소
+- [ConTomo 개발 지시서(PRD)](docs/contomo-prd.md)
+  - 목표와 성공 지표, 범위와 출시 구분
+  - 기능 요구사항 42건과 수용 기준, 비기능 요구사항
+  - 개발 규칙, 단계별 작업 지시, 인수 시험, 미결 사항
+
+## 두께 산출 알고리즘 검증
+
+조사 문서 5.5절의 펄스-에코 두께 산출 알고리즘을 BAM 공개 데이터셋(계단형 콘크리트 시편 Pk266, [doi:10.7910/DVN/NUU0WZ](https://doi.org/10.7910/DVN/NUU0WZ), CC0 1.0)으로 검증한 스크립트다. Python 3과 NumPy, SciPy가 필요하다.
+
+```
+python -I validation/fetch_bam_pk266.py data/bam-pk266
+python -I -X utf8 validation/validate_bam_pk266.py data/bam-pk266 validation/results
+```
+
+- `validation/fetch_bam_pk266.py`: 횡파 측정 30줄(약 158 MB)을 `data/`에 내려받는다. `data/`는 저장소에 넣지 않는다.
+- `validation/validate_bam_pk266.py`: 한 줄에서 교정하고 나머지 줄에서 기준 두께와 비교한다.
+- `validation/results/pk266_profile.csv`: 위치별 추정 두께(두 점 교정, 기본 조건).

@@ -189,5 +189,5 @@
   "view3d.isometric": "Isometric",
   "view3d.reset": "Reset",
   "view3d.unavailable": "The 3D view is not available here",
-  "view3d.rate": "3D render"
+  "view3d.area": "3D view"
 }

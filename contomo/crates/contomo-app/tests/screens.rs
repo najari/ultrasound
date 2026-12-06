@@ -1050,3 +1050,166 @@ fn ui_10_holding_a_step_button_keeps_changing_the_value() {
     harness.run();
     assert_eq!(harness.state().map.spec.cols, cols + 1);
 }
+
+#[test]
+fn ui_07_the_3d_view_rotates_zooms_pans_and_snaps_to_presets() {
+    use contomo_render::view3d::DisplayMode;
+    let mut harness = harness(live_state());
+    harness.run();
+    let area = harness.get_by_label("3D 뷰").rect();
+    assert!(area.width() > 200.0 && area.height() > 200.0, "{area:?}");
+    // 볼륨에 카메라를 맞춰 두었다. 그릴 크기를 화면이 정했다.
+    let fitted = harness.state().view3d.camera;
+    assert!(harness.state().view3d.bounds.is_some());
+    let wanted = harness.state().view3d.wanted;
+    assert!(wanted[0] >= 200 && wanted[1] >= 200, "{wanted:?}");
+    assert!(!harness.state().view3d.interacting);
+
+    // 끌면 돈다. 오른쪽으로 끌면 yaw가 줄고 아래로 끌면 pitch가 는다.
+    let center = area.center();
+    harness.drag_at(center);
+    harness.step();
+    harness.hover_at(center + egui::vec2(60.0, 0.0));
+    harness.step();
+    let turned = harness.state().view3d.camera;
+    assert!(turned.yaw_rad < fitted.yaw_rad, "{turned:?}");
+    assert!((turned.pitch_rad - fitted.pitch_rad).abs() < 1e-4);
+    assert_eq!(turned.distance_m, fitted.distance_m);
+    // 끄는 동안에는 절반 해상도로 그리게 한다
+    assert!(harness.state().view3d.interacting);
+    harness.hover_at(center + egui::vec2(60.0, 40.0));
+    harness.step();
+    assert!(harness.state().view3d.camera.pitch_rad > turned.pitch_rad);
+    harness.drop_at(center + egui::vec2(60.0, 40.0));
+    harness.run();
+    assert!(!harness.state().view3d.interacting);
+
+    // 휠을 굴리면 다가간다
+    let before = harness.state().view3d.camera;
+    harness.hover_at(center);
+    harness.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, 200.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+        modifiers: egui::Modifiers::NONE,
+    });
+    harness.run();
+    let nearer = harness.state().view3d.camera;
+    assert!(nearer.distance_m < before.distance_m, "{nearer:?}");
+    assert_eq!(nearer.yaw_rad, before.yaw_rad);
+
+    // 오른쪽 단추로 끌면 옮겨진다. 방향은 그대로다.
+    harness.event(egui::Event::PointerButton {
+        pos: center,
+        button: egui::PointerButton::Secondary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    harness.step();
+    harness.hover_at(center + egui::vec2(50.0, 30.0));
+    harness.step();
+    harness.event(egui::Event::PointerButton {
+        pos: center + egui::vec2(50.0, 30.0),
+        button: egui::PointerButton::Secondary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    harness.run();
+    let moved = harness.state().view3d.camera;
+    assert_ne!(moved.target_m, nearer.target_m);
+    assert_eq!(
+        (moved.yaw_rad, moved.pitch_rad),
+        (nearer.yaw_rad, nearer.pitch_rad)
+    );
+
+    // 방향 단추. 정면은 B-스캔과, 평면은 C-스캔과 같은 방향이다.
+    harness.get_by_label("정면").click();
+    harness.run();
+    let front = harness.state().view3d.camera;
+    assert_eq!((front.yaw_rad, front.pitch_rad), (0.0, 0.0));
+    harness.get_by_label("평면").click();
+    harness.run();
+    let top = harness.state().view3d.camera;
+    assert!((top.pitch_rad - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+    for label in ["측면", "등각"] {
+        harness.get_by_label(label).click();
+        harness.run();
+    }
+    // 초기화하면 처음 맞춘 카메라로 돌아간다
+    harness.get_by_label("초기화").click();
+    harness.run();
+    assert_eq!(harness.state().view3d.camera, fitted);
+
+    // 표시 방식에 따라 쓰는 값만 조정 패널에 나온다
+    assert!(harness.query_by_label("표시 방식").is_some());
+    assert!(harness.query_by_label("절단면").is_some());
+    assert!(harness.query_by_label("임계값").is_none());
+    harness.state_mut().view3d.mode = DisplayMode::Isosurface;
+    harness.run();
+    assert!(harness.query_all_by_label("임계값").next().is_some());
+    harness.state_mut().view3d.mode = DisplayMode::Composite;
+    harness.run();
+    assert!(harness.query_all_by_label("불투명도").next().is_some());
+    assert!(harness.query_by_label("임계값").is_none());
+}
+
+#[test]
+fn ui_10_two_fingers_zoom_and_move_the_3d_view() {
+    let mut harness = harness(live_state());
+    harness.run();
+    let center = harness.get_by_label("3D 뷰").rect().center();
+    let before = harness.state().view3d.camera;
+    let touch = |id: u64, phase: egui::TouchPhase, pos: egui::Pos2| egui::Event::Touch {
+        device_id: egui::TouchDeviceId(1),
+        id: egui::TouchId(id),
+        phase,
+        pos,
+        force: None,
+    };
+    // 두 손가락을 대고 벌린다. 가운데는 그대로 둔다.
+    harness.hover_at(center);
+    let (left, right) = (egui::vec2(-30.0, 0.0), egui::vec2(30.0, 0.0));
+    harness.event(touch(1, egui::TouchPhase::Start, center + left));
+    harness.event(touch(2, egui::TouchPhase::Start, center + right));
+    harness.step();
+    for spread in [1.5f32, 2.0, 2.5] {
+        harness.event(touch(1, egui::TouchPhase::Move, center + left * spread));
+        harness.event(touch(2, egui::TouchPhase::Move, center + right * spread));
+        harness.step();
+    }
+    let zoomed = harness.state().view3d.camera;
+    assert!(zoomed.distance_m < 0.6 * before.distance_m, "{zoomed:?}");
+    // 벌리는 동안에는 돌지 않는다
+    assert_eq!(
+        (zoomed.yaw_rad, zoomed.pitch_rad),
+        (before.yaw_rad, before.pitch_rad)
+    );
+    assert!(harness.state().view3d.interacting);
+
+    // 두 손가락을 같이 끌면 옮겨진다
+    let shift = egui::vec2(40.0, 25.0);
+    harness.event(touch(
+        1,
+        egui::TouchPhase::Move,
+        center + left * 2.5 + shift,
+    ));
+    harness.event(touch(
+        2,
+        egui::TouchPhase::Move,
+        center + right * 2.5 + shift,
+    ));
+    harness.step();
+    let panned = harness.state().view3d.camera;
+    assert_ne!(panned.target_m, zoomed.target_m);
+    assert!((panned.distance_m - zoomed.distance_m).abs() < 0.05 * zoomed.distance_m);
+
+    harness.event(touch(1, egui::TouchPhase::End, center + left * 2.5 + shift));
+    harness.event(touch(
+        2,
+        egui::TouchPhase::End,
+        center + right * 2.5 + shift,
+    ));
+    harness.run();
+    assert!(!harness.state().view3d.interacting);
+}

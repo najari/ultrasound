@@ -229,7 +229,7 @@ keys! {
     ViewIso => "view3d.isometric",
     ViewReset => "view3d.reset",
     View3dUnavailable => "view3d.unavailable",
-    View3dRate => "view3d.rate",
+    View3dArea => "view3d.area",
 }
 
 struct Table {

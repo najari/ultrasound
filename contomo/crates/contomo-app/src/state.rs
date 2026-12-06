@@ -11,6 +11,7 @@ use contomo_core::{
 };
 use contomo_device::{AcquisitionLimits, AcquisitionParams, LinkStats, SimProbe};
 use contomo_dsp::{Echo, Reading, ScanReading, min_measurable_thickness, peak_between};
+use contomo_render::view3d::{Axis, DisplayMode, OrbitCamera};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{
@@ -184,6 +185,80 @@ pub struct LiveView {
     last_volume_at: Option<std::time::Instant>,
 }
 
+/// 3D 뷰에 보이는 볼륨
+pub enum Shown3d {
+    /// 실시간 화면의 볼륨
+    Live(Arc<VolumeView>),
+    /// 맵의 합성 볼륨과 그 판 번호
+    Map(Arc<contomo_core::Volume>, u64),
+}
+
+impl Shown3d {
+    pub fn volume(&self) -> &contomo_core::Volume {
+        match self {
+            Self::Live(view) => &view.volume,
+            Self::Map(volume, _) => volume,
+        }
+    }
+
+    /// 볼륨이 바뀌었는지 알아보는 값. 같은 값이면 GPU에 다시 올리지 않는다.
+    pub fn key(&self) -> (u8, u64) {
+        match self {
+            Self::Live(view) => (0, view.seq),
+            Self::Map(_, version) => (1, *version),
+        }
+    }
+
+    /// 볼륨이 차지하는 상자의 두 꼭짓점[m]
+    pub fn bounds(&self) -> ([f32; 3], [f32; 3]) {
+        let (min, max) = self.volume().grid().bounds();
+        let point = |p: Position| [p.x.value() as f32, p.y.value() as f32, p.z.value() as f32];
+        (point(min), point(max))
+    }
+}
+
+/// 3D 뷰의 상태(UI-07). 그리는 일은 앱이 한다. 화면은 카메라와 표시 조건만 바꾼다.
+pub struct View3d {
+    pub camera: OrbitCamera,
+    pub mode: DisplayMode,
+    /// 등가면의 문턱. 표시 범위 안에서의 수준(0–1)이다.
+    pub threshold: f32,
+    /// 반투명 합성의 불투명도(0–1)
+    pub opacity: f32,
+    /// 절단면의 축. 위치는 커서를 따른다.
+    pub cut: Option<Axis>,
+    /// 앱이 그려 둔 그림. 아직 그리지 않았으면 없다.
+    pub texture: Option<eframe::egui::TextureId>,
+    /// GPU 렌더러를 쓸 수 없는 환경인가
+    pub unavailable: bool,
+    /// 화면이 바라는 그림의 크기[화소]
+    pub wanted: [u32; 2],
+    /// 끌거나 벌리는 중인가. 그동안은 절반 해상도로 그린다(설계 문서 8.2절).
+    pub interacting: bool,
+    /// 카메라를 맞춰 둔 볼륨의 상자. 상자가 달라지면 카메라를 다시 맞춘다.
+    pub bounds: Option<([f32; 3], [f32; 3])>,
+    /// 조작하는 동안 그림이 바뀌는 간격[ms]
+    pub interval_ms: Option<f32>,
+}
+
+impl Default for View3d {
+    fn default() -> Self {
+        Self {
+            camera: OrbitCamera::default(),
+            mode: DisplayMode::default(),
+            threshold: 0.5,
+            opacity: 0.3,
+            cut: None,
+            texture: None,
+            unavailable: false,
+            wanted: [0, 0],
+            interacting: false,
+            bounds: None,
+            interval_ms: None,
+        }
+    }
+}
+
 /// 격자의 칸(열, 행)
 pub type CellAt = (u32, u32);
 
@@ -290,6 +365,7 @@ pub struct AppState {
     pub display: DisplayParams,
     pub live: LiveView,
     pub map: MapPanel,
+    pub view3d: View3d,
     pub backend: Option<Backend>,
     /// 자동 교정이 값을 내지 못한 이유. 앞의 교정값을 그대로 쓰고 있다.
     pub calibration_warning: Option<String>,
@@ -354,6 +430,7 @@ impl AppState {
             display: DisplayParams::default(),
             live: LiveView::default(),
             map: MapPanel::default(),
+            view3d: View3d::default(),
             backend: None,
             calibration_warning: None,
             calibration_record: None,
@@ -525,6 +602,35 @@ impl AppState {
             _ => None,
         };
         self.map.version += 1;
+    }
+
+    /// 3D 뷰에 보일 볼륨. 맵 화면에서는 합성 볼륨, 그 밖에서는 실시간 볼륨이다.
+    pub fn shown_3d(&self) -> Option<Shown3d> {
+        if self.tab == Tab::Map {
+            let view = self.map.view.as_ref()?;
+            return Some(Shown3d::Map(
+                Arc::clone(view.volume.as_ref()?),
+                view.version,
+            ));
+        }
+        self.live.volume.clone().map(Shown3d::Live)
+    }
+
+    /// 3D 뷰에 표식으로 보일 커서의 좌표. 맵 화면에서는 지금 칸의 가운데다.
+    pub fn cursor_3d(&self) -> Option<Position> {
+        if self.tab != Tab::Map {
+            return self.cursor_position();
+        }
+        let (x, y) = self.map.current_center()?;
+        let view = self.map.view.as_ref()?;
+        let (min, max) = view.volume.as_ref()?.grid().bounds();
+        // 깊이는 그 칸의 두께, 읽지 못했으면 볼륨의 가운데
+        let z = self
+            .map
+            .current_reading()
+            .and_then(Reading::thickness)
+            .unwrap_or((min.z + max.z) * 0.5);
+        Some(Position { x, y, z })
     }
 
     /// 격자 정의를 쓸 수 있는 범위로 자른다.

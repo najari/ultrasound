@@ -7,4 +7,5 @@ pub mod npy;
 pub mod project;
 
 pub use import::{ImportError, LineLayout, import_line, pk266};
+pub use project::workdir::{Recovered, WorkDir, recover_work, work_sessions};
 pub use project::{FORMAT_VERSION, ProjectFileError, open_project, save_project};

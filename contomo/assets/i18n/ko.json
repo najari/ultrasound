@@ -129,5 +129,19 @@
   "status.no_volume": "영상이 없다. 설정 화면에서 어레이 시뮬레이터를 고르고 측정을 시작한다.",
   "device.sim_pair": "시뮬레이터: 탐촉자 한 쌍",
   "device.sim_linear": "시뮬레이터: 선형 12소자",
-  "device.sim_matrix": "시뮬레이터: 행렬 32소자"
+  "device.sim_matrix": "시뮬레이터: 행렬 32소자",
+  "device.tcp": "TCP 장치",
+  "device.address": "장치 주소",
+  "device.connect": "연결",
+  "live.save": "저장",
+  "live.record_all": "받는 프레임 모두 저장",
+  "live.stored": "저장한 스캔",
+  "link.lost": "연결이 끊겨 다시 연결하는 중이다",
+  "link.restored": "다시 연결했다. 시도 횟수",
+  "link.gave_up": "세 번 다시 연결했으나 실패했다. 장치와 케이블을 확인한 뒤 측정을 다시 시작한다",
+  "link.dropped": "프레임 누락",
+  "link.rejected": "버린 패킷",
+  "disk.low": "저장 공간이 500 MB 아래다. 공간을 비운다",
+  "disk.full": "저장 공간이 100 MB 아래여서 저장을 막았다. 공간을 비운다",
+  "status.recovered": "저장하지 않은 측정을 파일로 옮겨 두었다"
 }

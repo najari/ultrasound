@@ -2,12 +2,16 @@
 //!
 //! 모든 데이터 원천은 [`Device`] 트레이트 하나로 다룬다. 저장한 프레임을 수집 속도에
 //! 맞춰 내보내는 [`ReplayDevice`]와 가상 시편에서 파형을 합성하는 [`SimDevice`]가 있다.
-//! 실제 장치 연결은 3단계와 5단계에서 넣는다.
+//! [TcpDevice]는 프로토콜(protocol 모듈)대로 TCP로 연결하고, [SimServer]는
+//! 시뮬레이터를 그 프로토콜로 내보내는 장치 흉내 서버다. 직렬 연결은 5단계에서 넣는다.
 
 #![forbid(unsafe_code)]
 
+pub mod protocol;
 mod replay;
 mod sim;
+mod sim_server;
+mod tcp;
 
 use std::time::Duration;
 
@@ -15,6 +19,8 @@ use contomo_core::{Hertz, Meters, ProbeGeometry, RawFrame, Seconds};
 
 pub use replay::ReplayDevice;
 pub use sim::{Reflector, SimDevice, SimProbe, SimScene, SurfaceCrack};
+pub use sim_server::{Faults, ServerHandle, SimServer};
+pub use tcp::{LinkStats, TcpDevice};
 
 /// 장치가 알려 주는 정보
 #[derive(Clone, Debug, PartialEq)]
@@ -175,6 +181,12 @@ pub enum DeviceError {
     OutOfRange(&'static str),
     #[error("장치 안에서 오류가 났다: {0}")]
     Internal(String),
+    #[error("장치와의 연결이 끊겼다: {0}")]
+    Disconnected(String),
+    #[error("장치가 보낸 내용을 해석하지 못했다: {0}")]
+    Protocol(String),
+    #[error("장치가 요청을 거절했다: {0}")]
+    Refused(&'static str),
 }
 
 /// 데이터 원천. 실제 장치, 시뮬레이터, 파일 재생이 같은 인터페이스를 쓴다.

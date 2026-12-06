@@ -1,6 +1,6 @@
 //! ConTomo 화면 프로그램. egui에 의존하는 크레이트는 이것 하나다(NFR-15).
 //!
-//! 1단계의 화면은 공통 틀(UI-01), 파형 화면(UI-02), 설정 화면(UI-03)이다. 실시간, 맵,
+//! 화면은 공통 틀(UI-01), 실시간 화면(UI-05), 파형 화면(UI-02), 설정 화면(UI-03)이다. 맵과
 //! 분석 화면은 탭만 있고 내용은 뒤 단계에서 만든다.
 
 #![forbid(unsafe_code)]
@@ -10,6 +10,7 @@ pub mod fonts;
 pub mod i18n;
 pub mod slices;
 pub mod state;
+pub mod storage;
 pub mod ui;
 
 use std::path::PathBuf;
@@ -42,7 +43,11 @@ impl ContomoApp {
         ui::apply_density(&cc.egui_ctx, settings.density);
 
         let wake = cc.egui_ctx.clone();
-        let engine = engine::spawn(move || wake.request_repaint())
+        let options = engine::EngineOptions {
+            work_root: Some(engine::default_work_root()),
+            ..engine::EngineOptions::default()
+        };
+        let engine = engine::spawn_with(options, move || wake.request_repaint())
             .map_err(|e| format!("처리 스레드를 만들지 못했다: {e}"))?;
         let mut app = Self {
             state: AppState::new(settings, font),

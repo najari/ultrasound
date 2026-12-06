@@ -170,6 +170,20 @@ keys! {
     DeviceSimPair => "device.sim_pair",
     DeviceSimLinear => "device.sim_linear",
     DeviceSimMatrix => "device.sim_matrix",
+    DeviceTcp => "device.tcp",
+    DeviceAddress => "device.address",
+    DeviceConnect => "device.connect",
+    SaveFrame => "live.save",
+    RecordAll => "live.record_all",
+    StoredScans => "live.stored",
+    LinkLost => "link.lost",
+    LinkRestored => "link.restored",
+    LinkGaveUp => "link.gave_up",
+    LinkDropped => "link.dropped",
+    LinkRejected => "link.rejected",
+    DiskLow => "disk.low",
+    DiskFull => "disk.full",
+    Recovered => "status.recovered",
 }
 
 struct Table {

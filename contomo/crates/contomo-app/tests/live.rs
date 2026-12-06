@@ -122,7 +122,14 @@ fn at_05_live_auto_calibration_keeps_the_previous_value_when_a_crack_appears() {
 
 #[test]
 fn prc_06_without_a_gpu_the_image_comes_from_the_cpu_on_a_coarser_grid() {
-    let engine = engine::spawn_with(EngineOptions { allow_gpu: false }, || {}).unwrap();
+    let engine = engine::spawn_with(
+        EngineOptions {
+            allow_gpu: false,
+            ..EngineOptions::default()
+        },
+        || {},
+    )
+    .unwrap();
     start(&engine, SimProbe::Matrix4x8);
     engine.commands.send(Command::Play).unwrap();
     let events = wait_for(&engine, |e| matches!(e, Event::Volume(_)));

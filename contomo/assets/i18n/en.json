@@ -129,5 +129,19 @@
   "status.no_volume": "No image. Choose an array simulator on the Settings screen and start measuring.",
   "device.sim_pair": "Simulator: single pair",
   "device.sim_linear": "Simulator: linear, 12 elements",
-  "device.sim_matrix": "Simulator: matrix, 32 elements"
+  "device.sim_matrix": "Simulator: matrix, 32 elements",
+  "device.tcp": "TCP device",
+  "device.address": "Device address",
+  "device.connect": "Connect",
+  "live.save": "Save",
+  "live.record_all": "Save every frame",
+  "live.stored": "Saved scans",
+  "link.lost": "Connection lost. Reconnecting",
+  "link.restored": "Reconnected. Attempts",
+  "link.gave_up": "Reconnecting failed three times. Check the device and cable, then start measuring again",
+  "link.dropped": "Dropped frames",
+  "link.rejected": "Rejected packets",
+  "disk.low": "Less than 500 MB of storage left. Free some space",
+  "disk.full": "Less than 100 MB of storage left, so saving is blocked. Free some space",
+  "status.recovered": "Unsaved measurements were moved to a file"
 }

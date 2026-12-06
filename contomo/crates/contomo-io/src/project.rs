@@ -30,6 +30,8 @@ pub const FORMAT_VERSION: u32 = 2;
 /// `manifest.json`의 `format` 값
 pub const FORMAT_NAME: &str = "contomo-project";
 
+pub mod workdir;
+
 #[derive(Debug, thiserror::Error)]
 pub enum ProjectFileError {
     #[error("{path}: {source}")]
@@ -491,6 +493,51 @@ fn from_json<T: for<'de> Deserialize<'de>>(
     })
 }
 
+/// `manifest.json`을 해석한다. 버전을 먼저 본다. 더 새로운 형식은 나머지 구조가
+/// 달라졌을 수 있다.
+fn parse_manifest(bytes: &[u8]) -> Result<Manifest, ProjectFileError> {
+    #[derive(Deserialize)]
+    struct Version {
+        format: String,
+        format_version: u32,
+    }
+    let version: Version = from_json(bytes, "manifest.json")?;
+    if version.format != FORMAT_NAME {
+        return Err(ProjectFileError::NotAProject);
+    }
+    if version.format_version > FORMAT_VERSION {
+        return Err(ProjectFileError::NewerFormat {
+            found: version.format_version,
+            supported: FORMAT_VERSION,
+        });
+    }
+    from_json(bytes, "manifest.json")
+}
+
+/// 스캔 폴더 `dir`의 `meta.json`과 `raw.npy`의 내용에서 스캔을 만든다.
+fn scan_from_bytes(meta: &[u8], raw: &[u8], dir: &str) -> Result<Scan, ProjectFileError> {
+    let meta_entry = format!("{dir}/meta.json");
+    let raw_entry = format!("{dir}/raw.npy");
+    let dto: ScanDto = from_json(meta, &meta_entry)?;
+    let array = npy::read(raw).map_err(|source| ProjectFileError::Npy {
+        entry: raw_entry.clone(),
+        source,
+    })?;
+    if (array.rows, array.cols) != (dto.frame.n_pairs as usize, dto.frame.n_samples as usize) {
+        return Err(invalid(
+            &raw_entry,
+            format!(
+                "배열이 {} × {}인데 meta.json은 {} × {}이다",
+                array.rows, array.cols, dto.frame.n_pairs, dto.frame.n_samples
+            ),
+        ));
+    }
+    let npy::NpyData::I16(samples) = array.data else {
+        return Err(invalid(&raw_entry, "원시 파형은 <i2 배열이어야 한다"));
+    };
+    scan_from_dto(dto, samples, &meta_entry)
+}
+
 /// ZIP에서 프로젝트를 읽는다.
 fn read_archive(input: impl Read + std::io::Seek) -> Result<Project, ProjectFileError> {
     let mut zip = ZipArchive::new(input).map_err(|_| ProjectFileError::NotAProject)?;
@@ -506,23 +553,7 @@ fn read_archive(input: impl Read + std::io::Seek) -> Result<Project, ProjectFile
             bytes
         }
     };
-    // 버전을 먼저 본다. 더 새로운 형식은 나머지 구조가 달라졌을 수 있다.
-    #[derive(Deserialize)]
-    struct Version {
-        format: String,
-        format_version: u32,
-    }
-    let version: Version = from_json(&manifest, "manifest.json")?;
-    if version.format != FORMAT_NAME {
-        return Err(ProjectFileError::NotAProject);
-    }
-    if version.format_version > FORMAT_VERSION {
-        return Err(ProjectFileError::NewerFormat {
-            found: version.format_version,
-            supported: FORMAT_VERSION,
-        });
-    }
-    let manifest: Manifest = from_json(&manifest, "manifest.json")?;
+    let manifest = parse_manifest(&manifest)?;
 
     let mut calibrations = Vec::with_capacity(manifest.calibrations.len());
     for entry in &manifest.calibrations {
@@ -531,29 +562,9 @@ fn read_archive(input: impl Read + std::io::Seek) -> Result<Project, ProjectFile
     }
     let mut scans = Vec::with_capacity(manifest.scans.len());
     for dir in &manifest.scans {
-        let meta = format!("{dir}/meta.json");
-        let dto: ScanDto = from_json(&read_entry(&mut zip, &meta)?, &meta)?;
-
-        let raw = format!("{dir}/raw.npy");
-        let bytes = read_entry(&mut zip, &raw)?;
-        let npy_error = |source| ProjectFileError::Npy {
-            entry: raw.clone(),
-            source,
-        };
-        let array = npy::read(bytes.as_slice()).map_err(npy_error)?;
-        if (array.rows, array.cols) != (dto.frame.n_pairs as usize, dto.frame.n_samples as usize) {
-            return Err(invalid(
-                &raw,
-                format!(
-                    "배열이 {} × {}인데 meta.json은 {} × {}이다",
-                    array.rows, array.cols, dto.frame.n_pairs, dto.frame.n_samples
-                ),
-            ));
-        }
-        let npy::NpyData::I16(samples) = array.data else {
-            return Err(invalid(&raw, "원시 파형은 <i2 배열이어야 한다"));
-        };
-        scans.push(scan_from_dto(dto, samples, &meta)?);
+        let meta = read_entry(&mut zip, &format!("{dir}/meta.json"))?;
+        let raw = read_entry(&mut zip, &format!("{dir}/raw.npy"))?;
+        scans.push(scan_from_bytes(&meta, &raw, dir)?);
     }
 
     let project = Project {

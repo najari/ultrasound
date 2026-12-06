@@ -4,13 +4,16 @@
 
 mod batch;
 mod bench;
+mod link;
 mod pk266;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use contomo_core::{Calibration, Meters, MetersPerSecond, Seconds};
+use contomo_device::SimProbe;
 use contomo_dsp::{Reading, ThicknessParams};
 
 #[derive(Parser)]
@@ -78,8 +81,57 @@ enum Command {
         #[arg(long)]
         csv: Option<PathBuf>,
     },
+    /// 장치 흉내 서버. 시뮬레이터의 프레임을 프로토콜대로 TCP로 보낸다.
+    SimServer {
+        /// 기다릴 주소
+        #[arg(long, default_value = "127.0.0.1:7340")]
+        listen: String,
+        #[arg(long, value_enum, default_value = "matrix")]
+        probe: ProbeKind,
+        /// 초당 프레임 수
+        #[arg(long, default_value_t = 5.0)]
+        rate: f64,
+        /// 이 간격[초]으로 연결을 끊는다. 연결 복구 시험용
+        #[arg(long)]
+        disconnect_every_s: Option<f64>,
+    },
+    /// 장치에 연결해 받는 프레임을 작업 폴더에 기록한다.
+    Record {
+        /// 장치의 주소
+        #[arg(long, default_value = "127.0.0.1:7340")]
+        connect: String,
+        /// 작업 폴더. 없거나 비어 있어야 한다.
+        #[arg(long)]
+        work: PathBuf,
+        /// 이만큼 받으면 끝낸다.
+        #[arg(long)]
+        frames: Option<u64>,
+        /// 이 시간[초]이 지나면 끝낸다.
+        #[arg(long)]
+        seconds: Option<f64>,
+        /// 프레임 몇 개마다 하나를 저장할지
+        #[arg(long, default_value_t = 1)]
+        keep_every: u64,
+    },
+    /// 작업 폴더에서 프로젝트를 복구해 파일로 저장한다.
+    Recover {
+        /// 작업 폴더
+        work: PathBuf,
+        /// 저장할 프로젝트 파일(.contomo)
+        #[arg(short, long)]
+        output: PathBuf,
+    },
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum ProbeKind {
+    /// 탐촉자 한 쌍
+    Single,
+    /// 선형 12소자
+    Linear,
+    /// 행렬 32소자
+    Matrix,
+}
 #[derive(Clone, Copy, ValueEnum)]
 enum RegressTarget {
     /// BAM 계단형 시편 Pk266의 횡파 30줄(AT-01)
@@ -190,5 +242,31 @@ fn run(cli: Cli) -> Result<bool, String> {
             }
             Ok(true)
         }
+        Command::SimServer {
+            listen,
+            probe,
+            rate,
+            disconnect_every_s,
+        } => {
+            let probe = match probe {
+                ProbeKind::Single => SimProbe::SinglePair,
+                ProbeKind::Linear => SimProbe::Linear12,
+                ProbeKind::Matrix => SimProbe::Matrix4x8,
+            };
+            let every = match disconnect_every_s {
+                Some(s) if s.is_finite() && s > 0.0 => Some(Duration::from_secs_f64(s)),
+                Some(s) => return Err(format!("끊는 간격 {s}초는 쓸 수 없다")),
+                None => None,
+            };
+            link::sim_server(&listen, probe, rate, every)
+        }
+        Command::Record {
+            connect,
+            work,
+            frames,
+            seconds,
+            keep_every,
+        } => link::record(&connect, &work, frames, seconds, keep_every),
+        Command::Recover { work, output } => link::recover(&work, &output),
     }
 }

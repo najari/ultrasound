@@ -11,10 +11,11 @@ use contomo_dsp::{Reading, Unreadable};
 use eframe::egui;
 use egui_plot::{Axis, HLine, Legend, Line, Plot, PlotImage, PlotPoint, Span, VLine};
 
-use crate::engine::{Backend, Command};
+use crate::engine::{Backend, Command, LinkState};
 use crate::i18n::{Key, Lang, tr};
 use crate::slices::{Colormap, Smoothing};
 use crate::state::{Action, AppState, Density, DeviceKind, FontSource, LengthUnit, Status, Tab};
+use crate::storage::DiskState;
 
 /// 조정 패널의 폭[px]
 const ADJUST_WIDTH: f32 = 360.0;
@@ -113,7 +114,9 @@ fn tabs(ui: &mut egui::Ui, state: &mut AppState, lang: Lang) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let name = match (&state.source, state.device) {
                 (Some(path), _) => path.file_name().map(|n| n.to_string_lossy().into_owned()),
-                (None, DeviceKind::Simulator(_)) => Some(state.device_model.clone()),
+                (None, DeviceKind::Simulator(_) | DeviceKind::Tcp) => {
+                    Some(state.device_model.clone())
+                }
                 _ => None,
             };
             if let Some(name) = name {
@@ -288,8 +291,55 @@ fn status(ui: &mut egui::Ui, state: &AppState, lang: Lang) {
             ui.separator();
             ui.colored_label(warn, tr(lang, Key::BackendCpu));
         }
+        // 장치와의 연결(DEV-06)
+        match &state.link {
+            Some(LinkState::Lost(_)) => {
+                ui.separator();
+                ui.colored_label(warn, tr(lang, Key::LinkLost));
+            }
+            Some(LinkState::GaveUp(_)) => {
+                ui.separator();
+                ui.colored_label(ui.visuals().error_fg_color, tr(lang, Key::LinkGaveUp));
+            }
+            Some(LinkState::Restored { attempt }) => {
+                ui.separator();
+                ui.label(format!("{} {attempt}", tr(lang, Key::LinkRestored)));
+            }
+            None => {}
+        }
+        let stats = state.link_stats;
+        if stats.dropped_frames > 0 || stats.rejected_messages > 0 {
+            ui.separator();
+            ui.colored_label(
+                warn,
+                format!(
+                    "{} {} · {} {}",
+                    tr(lang, Key::LinkDropped),
+                    stats.dropped_frames,
+                    tr(lang, Key::LinkRejected),
+                    stats.rejected_messages
+                ),
+            );
+        }
+        match state.disk {
+            DiskState::Ok => {}
+            DiskState::Low => {
+                ui.separator();
+                ui.colored_label(warn, tr(lang, Key::DiskLow));
+            }
+            DiskState::Full => {
+                ui.separator();
+                ui.colored_label(ui.visuals().error_fg_color, tr(lang, Key::DiskFull));
+            }
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if !state.scans.is_empty() {
+            if state.is_live() && state.stored_scans > 0 {
+                ui.label(format!(
+                    "{} {}",
+                    tr(lang, Key::StoredScans),
+                    state.stored_scans
+                ));
+            } else if !state.scans.is_empty() {
                 ui.label(format!(
                     "{}{}",
                     state.scans.len(),
@@ -625,7 +675,27 @@ fn live_adjust(ui: &mut egui::Ui, state: &mut AppState, lang: Lang) {
             } else if ui.button(tr(lang, Key::MeasureStart)).clicked() {
                 state.send(Command::Play);
             }
+            // 지금 보는 프레임을 스캔으로 저장한다. 시작, 정지, 저장의 세 번이면 된다(NFR-09).
+            let can_save = state.live.volume.is_some() || state.trace.is_some();
+            if ui
+                .add_enabled(can_save, egui::Button::new(tr(lang, Key::SaveFrame)))
+                .clicked()
+            {
+                state.send(Command::SaveFrame);
+            }
         });
+        let mut recording = state.recording;
+        if ui
+            .checkbox(&mut recording, tr(lang, Key::RecordAll))
+            .changed()
+        {
+            state.send(Command::Record(recording));
+        }
+        value_row(
+            ui,
+            tr(lang, Key::StoredScans),
+            &state.stored_scans.to_string(),
+        );
     });
 
     // --- 장치에 전송하는 항목. 저장한 데이터에서는 읽기만 한다. ---
@@ -1053,16 +1123,29 @@ fn settings(ui: &mut egui::Ui, state: &mut AppState, lang: Lang) {
         state.device == DeviceKind::Replay,
         tr(lang, Key::DeviceReplay),
     );
-    for (probe, key) in [
-        (SimProbe::SinglePair, Key::DeviceSimPair),
-        (SimProbe::Linear12, Key::DeviceSimLinear),
-        (SimProbe::Matrix4x8, Key::DeviceSimMatrix),
-    ] {
-        let chosen = state.device == DeviceKind::Simulator(probe);
-        if ui.radio(chosen, tr(lang, key)).clicked() && !chosen {
-            state.send(Command::UseSimulator(probe));
+    // 한 줄에 놓는다. 세로로 쌓으면 현장용 밀도에서 설정 화면이 창보다 길어진다.
+    ui.horizontal(|ui| {
+        for (probe, key) in [
+            (SimProbe::SinglePair, Key::DeviceSimPair),
+            (SimProbe::Linear12, Key::DeviceSimLinear),
+            (SimProbe::Matrix4x8, Key::DeviceSimMatrix),
+        ] {
+            let chosen = state.device == DeviceKind::Simulator(probe);
+            if ui.radio(chosen, tr(lang, key)).clicked() && !chosen {
+                state.send(Command::UseSimulator(probe));
+            }
         }
-    }
+    });
+    // TCP 장치는 주소를 적고 연결한다(DEV-04)
+    ui.horizontal(|ui| {
+        let _ = ui.radio(state.device == DeviceKind::Tcp, tr(lang, Key::DeviceTcp));
+        let name = ui.label(tr(lang, Key::DeviceAddress));
+        ui.add(egui::TextEdit::singleline(&mut state.address_input).desired_width(180.0))
+            .labelled_by(name.id);
+        if ui.button(tr(lang, Key::DeviceConnect)).clicked() {
+            state.send(Command::Connect(state.address_input.trim().to_owned()));
+        }
+    });
     ui.add_enabled(
         false,
         egui::RadioButton::new(false, tr(lang, Key::DeviceReal)),
@@ -1073,7 +1156,7 @@ fn settings(ui: &mut egui::Ui, state: &mut AppState, lang: Lang) {
         }
         if ui
             .add_enabled(
-                !state.scans.is_empty(),
+                !state.scans.is_empty() || state.stored_scans > 0,
                 egui::Button::new(tr(lang, Key::SaveProject)),
             )
             .clicked()
@@ -1082,6 +1165,14 @@ fn settings(ui: &mut egui::Ui, state: &mut AppState, lang: Lang) {
         }
     });
     ui.small(tr(lang, Key::OpenHint));
+    if let Some((path, scans)) = &state.recovered {
+        ui.label(format!(
+            "{}: {} ({} {scans})",
+            tr(lang, Key::Recovered),
+            path.display(),
+            tr(lang, Key::StoredScans)
+        ));
+    }
     if let Some(path) = &state.source {
         ui.label(format!(
             "{}: {}",

@@ -9,15 +9,17 @@ use std::sync::Arc;
 use contomo_core::{
     Calibration, CalibrationRecord, Hertz, Meters, MetersPerSecond, Position, Seconds,
 };
-use contomo_device::{AcquisitionLimits, AcquisitionParams, SimProbe};
+use contomo_device::{AcquisitionLimits, AcquisitionParams, LinkStats, SimProbe};
 use contomo_dsp::{Echo, Reading, ScanReading, min_measurable_thickness, peak_between};
 use serde::{Deserialize, Serialize};
 
+use crate::engine::LinkState;
 use crate::engine::{
     Backend, Command, DEFAULT_RATE_HZ, Event, ProcessingParams, ScanSummary, TraceView, VolumeView,
 };
 use crate::i18n::{Key, Lang};
 use crate::slices::{DisplayParams, Plane, SliceImage, amplitude_db, slice};
+use crate::storage::DiskState;
 
 /// 화면
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -156,7 +158,12 @@ pub enum DeviceKind {
     /// 파일 재생
     Replay,
     Simulator(SimProbe),
+    /// TCP로 연결한 장치
+    Tcp,
 }
+
+/// 설정 화면의 주소 칸에 처음 들어 있는 값. `contomo-cli sim-server`의 기본 주소다.
+pub const DEFAULT_ADDRESS: &str = "127.0.0.1:7340";
 
 /// 실시간 화면의 상태(UI-05)
 #[derive(Default)]
@@ -213,6 +220,18 @@ pub struct AppState {
     pub calibration_warning: Option<String>,
     /// 지금 쓰는 교정의 기록(방법, 자리, 시각)
     pub calibration_record: Option<CalibrationRecord>,
+    /// 설정 화면에서 편집 중인 장치 주소
+    pub address_input: String,
+    /// 작업 폴더에 저장한 스캔의 수
+    pub stored_scans: usize,
+    /// 받는 프레임을 모두 저장하는 중인지
+    pub recording: bool,
+    /// 장치와의 연결에 마지막으로 생긴 일(DEV-06)
+    pub link: Option<LinkState>,
+    pub link_stats: LinkStats,
+    pub disk: DiskState,
+    /// 저장하지 않은 측정을 옮겨 둔 파일과 그 스캔 수
+    pub recovered: Option<(PathBuf, usize)>,
 
     pub calibration: Calibration,
     /// 편집 중인 음속[m/s]과 영점 시간[µs]. 범위 안이면 교정값이 된다.
@@ -262,6 +281,13 @@ impl AppState {
             backend: None,
             calibration_warning: None,
             calibration_record: None,
+            address_input: DEFAULT_ADDRESS.to_owned(),
+            stored_scans: 0,
+            recording: false,
+            link: None,
+            link_stats: LinkStats::default(),
+            disk: DiskState::Ok,
+            recovered: None,
             calibration,
             velocity_input: calibration.velocity().value(),
             zero_time_input_us: calibration.zero_time().as_micros(),
@@ -297,6 +323,8 @@ impl AppState {
                 self.source = Some(source);
                 self.device = DeviceKind::Replay;
                 self.device_model.clear();
+                self.link = None;
+                self.link_stats = LinkStats::default();
                 self.live = LiveView::default();
                 self.calibration_warning = None;
                 self.scans = scans;
@@ -329,27 +357,28 @@ impl AppState {
                 limits,
                 acquisition,
             } => {
-                self.device = DeviceKind::Simulator(probe);
-                self.device_model = model;
+                self.start_live(DeviceKind::Simulator(probe), model, n_pairs);
                 self.limits = limits;
                 self.acquisition = acquisition;
-                self.source = None;
-                self.scans.clear();
-                self.readings.clear();
-                self.trace = None;
-                self.live = LiveView::default();
-                self.calibration_warning = None;
-                self.selected = 0;
-                self.playing = false;
-                self.note.clear();
-                self.status = Status::Info(Key::StatusPaused);
-                // 어레이는 영상을, 탐촉자 한 쌍은 파형을 본다
-                self.tab = if n_pairs > 1 {
-                    Tab::Live
-                } else {
-                    Tab::Waveform
-                };
             }
+            Event::Connected {
+                address,
+                model,
+                n_pairs,
+                limits,
+                acquisition,
+            } => {
+                self.start_live(DeviceKind::Tcp, model, n_pairs);
+                self.address_input = address;
+                self.limits = limits;
+                self.acquisition = acquisition;
+            }
+            Event::Link(state) => self.link = Some(state),
+            Event::LinkStats(stats) => self.link_stats = stats,
+            Event::Stored { scans } => self.stored_scans = scans,
+            Event::Recording(on) => self.recording = on,
+            Event::Disk(state) => self.disk = state,
+            Event::Recovered { path, scans, .. } => self.recovered = Some((path, scans)),
             Event::Volume(view) => self.accept_volume(view),
             Event::CalibrationWarning(warning) => self.calibration_warning = warning,
             Event::Backend(backend) => self.backend = Some(backend),
@@ -383,6 +412,32 @@ impl AppState {
             Event::Saved(path) => self.status = Status::Saved(path),
             Event::Failed(reason) => self.status = Status::Error(reason),
         }
+    }
+
+    /// 실시간 측정을 새 장치로 시작할 때 앞의 데이터와 표시를 비운다.
+    fn start_live(&mut self, device: DeviceKind, model: String, n_pairs: u32) {
+        self.device = device;
+        self.device_model = model;
+        self.source = None;
+        self.scans.clear();
+        self.readings.clear();
+        self.trace = None;
+        self.live = LiveView::default();
+        self.calibration_warning = None;
+        self.link = None;
+        self.link_stats = LinkStats::default();
+        self.stored_scans = 0;
+        self.recording = false;
+        self.selected = 0;
+        self.playing = false;
+        self.note.clear();
+        self.status = Status::Info(Key::StatusPaused);
+        // 어레이는 영상을, 탐촉자 한 쌍은 파형을 본다
+        self.tab = if n_pairs > 1 {
+            Tab::Live
+        } else {
+            Tab::Waveform
+        };
     }
 
     /// 고른 스캔이 바뀌었을 때 메모 칸을 그 스캔의 것으로 바꾼다.
@@ -601,7 +656,7 @@ impl AppState {
 
     /// 실시간으로 받는 장치인가. 저장한 데이터에서는 수집 조건을 바꿀 수 없다.
     pub fn is_live(&self) -> bool {
-        matches!(self.device, DeviceKind::Simulator(_))
+        matches!(self.device, DeviceKind::Simulator(_) | DeviceKind::Tcp)
     }
 
     /// 포화한 표본이 있는가

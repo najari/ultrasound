@@ -6,14 +6,17 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use contomo_app::engine::{Backend, Command, Event, ScanSummary, TraceView, VolumeView};
+use contomo_app::engine::{Backend, Command, Event, LinkState, ScanSummary, TraceView, VolumeView};
 use contomo_app::i18n::Lang;
 use contomo_app::state::{Action, AppState, Density, FontSource, Settings, Tab};
+use contomo_app::storage::DiskState;
 use contomo_app::{fonts, ui};
 use contomo_core::{
     Calibration, CalibrationRecord, Hertz, Meters, MetersPerSecond, ScanPlacement, Seconds,
 };
-use contomo_device::{AcquisitionLimits, AcquisitionParams, Device, SimDevice, SimProbe, SimScene};
+use contomo_device::{
+    AcquisitionLimits, AcquisitionParams, Device, LinkStats, SimDevice, SimProbe, SimScene,
+};
 use contomo_dsp::{
     DirectMute, FrameParams, VolumeThicknessParams, preprocess_frame, reconstruct_cpu,
     thickness_map,
@@ -662,4 +665,134 @@ fn render_screens_to_png() {
     let path = out.join("waveform-pk266.png");
     harness.render().unwrap().save(&path).unwrap();
     eprintln!("{}", path.display());
+}
+
+#[test]
+fn ui_05_start_stop_and_save_take_three_actions() {
+    let mut harness = harness(live_state());
+    harness.run();
+    let playback = |playing| Event::Playback {
+        playing,
+        position: 0,
+        finished: false,
+    };
+    harness.get_by_label("측정 시작").click();
+    harness.run();
+    harness.state_mut().apply(playback(true));
+    harness.run();
+    harness.get_by_label("측정 정지").click();
+    harness.run();
+    harness.state_mut().apply(playback(false));
+    harness.run();
+    // 현장용 밀도에서 누르는 대상의 높이는 44 px 이상이다(NFR-09)
+    let save = harness.get_by_label("저장");
+    assert!(save.rect().height() >= 44.0, "{:?}", save.rect());
+    save.click();
+    harness.run();
+    assert_eq!(
+        harness.state().outbox,
+        [
+            Action::Engine(Command::Play),
+            Action::Engine(Command::Pause),
+            Action::Engine(Command::SaveFrame)
+        ]
+    );
+
+    // 저장한 수가 상태줄에 나온다
+    harness.state_mut().apply(Event::Stored { scans: 1 });
+    harness.run();
+    assert!(harness.query_by_label("저장한 스캔 1").is_some());
+
+    // 받는 프레임을 모두 저장하게 한다
+    harness.state_mut().outbox.clear();
+    harness.get_by_label("받는 프레임 모두 저장").click();
+    harness.run();
+    assert_eq!(
+        harness.state().outbox,
+        [Action::Engine(Command::Record(true))]
+    );
+}
+
+#[test]
+fn dev_06_link_trouble_and_low_storage_show_in_the_status_bar() {
+    let shown = |event: Event, text: &str| {
+        let mut harness = harness(live_state());
+        harness.state_mut().apply(event);
+        harness.run();
+        let node = harness.get_by_label(text);
+        assert!(node.rect().right() <= WIDTH, "{text}: {:?}", node.rect());
+    };
+    shown(
+        Event::Link(LinkState::Lost("끊김".to_owned())),
+        "연결이 끊겨 다시 연결하는 중이다",
+    );
+    shown(
+        Event::Link(LinkState::Restored { attempt: 2 }),
+        "다시 연결했다. 시도 횟수 2",
+    );
+    shown(
+        Event::Link(LinkState::GaveUp("끊김".to_owned())),
+        "세 번 다시 연결했으나 실패했다. 장치와 케이블을 확인한 뒤 측정을 다시 시작한다",
+    );
+    shown(
+        Event::LinkStats(LinkStats {
+            dropped_frames: 2,
+            rejected_messages: 1,
+            reconnects: 1,
+        }),
+        "프레임 누락 2 · 버린 패킷 1",
+    );
+    shown(
+        Event::Disk(DiskState::Low),
+        "저장 공간이 500 MB 아래다. 공간을 비운다",
+    );
+    shown(
+        Event::Disk(DiskState::Full),
+        "저장 공간이 100 MB 아래여서 저장을 막았다. 공간을 비운다",
+    );
+}
+
+#[test]
+fn dev_04_settings_connect_to_a_tcp_device() {
+    let mut state = empty_state();
+    state.tab = Tab::Settings;
+    state.address_input = " 192.168.0.20:7340 ".to_owned();
+    let mut harness = harness(state);
+    harness.run();
+    assert!(harness.query_by_label("TCP 장치").is_some());
+    harness.get_by_label("연결").click();
+    harness.run();
+    assert_eq!(
+        harness.state().outbox,
+        [Action::Engine(Command::Connect(
+            "192.168.0.20:7340".to_owned()
+        ))]
+    );
+
+    // 연결되면 어레이 장치는 실시간 화면으로 간다
+    harness.state_mut().apply(Event::Connected {
+        address: "192.168.0.20:7340".to_owned(),
+        model: "ConTomo Sim M32".to_owned(),
+        n_pairs: 496,
+        limits: AcquisitionLimits::default(),
+        acquisition: AcquisitionParams::default(),
+    });
+    harness.run();
+    assert_eq!(harness.state().tab, Tab::Live);
+    assert!(harness.state().is_live());
+    assert!(harness.query_by_label("ConTomo Sim M32").is_some());
+
+    // 저장하지 않고 남은 측정을 옮겨 둔 곳을 설정 화면에서 알린다
+    harness.state_mut().apply(Event::Recovered {
+        path: PathBuf::from("recovered").join("a.contomo"),
+        scans: 3,
+        incomplete: 0,
+    });
+    harness.state_mut().tab = Tab::Settings;
+    harness.run();
+    assert!(
+        harness
+            .query_by_label_contains("저장하지 않은 측정을 파일로 옮겨 두었다")
+            .is_some()
+    );
 }

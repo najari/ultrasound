@@ -11,4 +11,6 @@ workspace = true
 
 [dependencies]
 contomo-core.workspace = true
+postcard.workspace = true
+serde.workspace = true
 thiserror.workspace = true

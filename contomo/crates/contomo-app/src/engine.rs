@@ -11,6 +11,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use contomo_core::{
@@ -18,8 +19,8 @@ use contomo_core::{
     ProjectInfo, RawFrame, ScanPlacement, Seconds, ThicknessReference, Volume, VolumeGrid,
 };
 use contomo_device::{
-    AcqMode, AcquisitionLimits, AcquisitionParams, Device, DeviceError, ReplayDevice, SimDevice,
-    SimProbe, SimScene,
+    AcqMode, AcquisitionLimits, AcquisitionParams, Device, DeviceError, DeviceInfo, LinkStats,
+    ReplayDevice, SimDevice, SimProbe, SimScene, TcpDevice,
 };
 use contomo_dsp::{
     DirectMute, FrameParams, PreprocessParams, Preprocessor, ScanReading, SurfaceMute,
@@ -28,7 +29,9 @@ use contomo_dsp::{
     mute_direct, preprocess_frame, read_scans, read_single, reconstruct_cpu, thickness_map,
 };
 use contomo_recon::{DEFAULT_SLABS, GpuReconstructor};
-use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, select, unbounded};
+use crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError, bounded, select, unbounded};
+
+use crate::storage::{DiskState, Storage, StoreCommand};
 
 /// 처음 켰을 때의 재생 속도[프레임/초]
 pub const DEFAULT_RATE_HZ: f64 = 10.0;
@@ -107,17 +110,68 @@ impl ProcessingParams {
     }
 }
 
+/// 연결이 끊겼을 때 다시 연결해 보는 횟수(DEV-06)
+pub const RECONNECT_ATTEMPTS: u32 = 3;
+
 /// 엔진을 띄울 때 정하는 것
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EngineOptions {
     /// GPU 재구성을 시도할지. 끄면 처음부터 CPU로 재구성한다.
     pub allow_gpu: bool,
+    /// 측정 중에 스캔을 풀어 쓰는 작업 폴더들을 두는 곳. 없으면 저장하지 못한다.
+    pub work_root: Option<PathBuf>,
+    /// 다시 연결하기 전에 기다리는 시간
+    pub reconnect_wait: Duration,
+    /// 시험용. 저장 공간이 이만큼 남은 것으로 본다.
+    pub free_space: Option<u64>,
 }
 
 impl Default for EngineOptions {
     fn default() -> Self {
-        Self { allow_gpu: true }
+        Self {
+            allow_gpu: true,
+            work_root: None,
+            reconnect_wait: Duration::from_secs(1),
+            free_space: None,
+        }
     }
+}
+
+/// 작업 폴더들을 두는 기본 위치. 환경 변수 `CONTOMO_WORK_DIR`로 바꿀 수 있다.
+pub fn default_work_root() -> PathBuf {
+    let var = |name: &str| {
+        std::env::var_os(name)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    if let Some(dir) = var("CONTOMO_WORK_DIR") {
+        return dir;
+    }
+    if let Some(dir) = var("LOCALAPPDATA") {
+        return dir.join("ConTomo").join("work");
+    }
+    if let Some(dir) = var("XDG_STATE_HOME") {
+        return dir.join("contomo").join("work");
+    }
+    if let Some(dir) = var("HOME") {
+        return dir
+            .join(".local")
+            .join("state")
+            .join("contomo")
+            .join("work");
+    }
+    std::env::temp_dir().join("contomo-work")
+}
+
+/// 장치와의 연결에 생긴 일(DEV-06)
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LinkState {
+    /// 연결이 끊겼다. 다시 연결하는 중이다.
+    Lost(String),
+    /// 몇 번째 시도에 다시 연결됐다.
+    Restored { attempt: u32 },
+    /// 정한 횟수만큼 해 보았으나 연결하지 못했다.
+    GaveUp(String),
 }
 
 /// 화면이 보내는 명령
@@ -128,6 +182,12 @@ pub enum Command {
     Save(PathBuf),
     /// 시뮬레이터를 장치로 쓴다.
     UseSimulator(SimProbe),
+    /// `주소:포트`의 장치에 TCP로 연결한다(DEV-04).
+    Connect(String),
+    /// 지금 보는 프레임을 스캔으로 저장한다(UI-05).
+    SaveFrame,
+    /// 받는 프레임을 모두 저장할지
+    Record(bool),
     Play,
     Pause,
     Restart,
@@ -222,6 +282,30 @@ pub enum Event {
         /// 끝까지 재생해서 멈췄다
         finished: bool,
     },
+    /// TCP 장치에 연결했다.
+    Connected {
+        address: String,
+        model: String,
+        n_pairs: u32,
+        limits: AcquisitionLimits,
+        acquisition: AcquisitionParams,
+    },
+    Link(LinkState),
+    LinkStats(LinkStats),
+    /// 작업 폴더에 저장한 스캔의 수
+    Stored {
+        scans: usize,
+    },
+    /// 받는 프레임을 모두 저장하는 중인지
+    Recording(bool),
+    Disk(DiskState),
+    /// 저장하지 않고 남은 측정을 프로젝트 파일로 옮겨 두었다(DAT-03).
+    Recovered {
+        path: PathBuf,
+        scans: usize,
+        /// 쓰다 만 스캔의 수. 버렸다.
+        incomplete: usize,
+    },
     Saved(PathBuf),
     Failed(String),
 }
@@ -233,29 +317,53 @@ pub struct EngineHandle {
 }
 
 /// 처리 스레드와 장치 스레드를 띄운다. `wake`는 화면을 깨우는 함수다.
-pub fn spawn(wake: impl Fn() + Send + 'static) -> std::io::Result<EngineHandle> {
+pub fn spawn(wake: impl Fn() + Send + Sync + 'static) -> std::io::Result<EngineHandle> {
     spawn_with(EngineOptions::default(), wake)
 }
 
 pub fn spawn_with(
     options: EngineOptions,
-    wake: impl Fn() + Send + 'static,
+    wake: impl Fn() + Send + Sync + 'static,
 ) -> std::io::Result<EngineHandle> {
+    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
     let (command_tx, command_rx) = unbounded();
     let (event_tx, event_rx) = unbounded();
     let (device_tx, device_rx) = unbounded();
     // 용량 2: 처리가 밀리면 가장 오래된 프레임을 버린다
     let (frame_tx, frame_rx) = bounded(2);
+    // 연결 상태는 버리면 안 되므로 프레임과 다른 길로 보낸다
+    let (note_tx, note_rx) = unbounded();
+    // 저장할 프레임은 하나도 버리지 않는다
+    let (store_tx, store_rx) = unbounded();
+    let recording = Arc::new(AtomicBool::new(false));
 
-    let drop_rx = frame_rx.clone();
+    let mut storage = Storage::new(
+        options.work_root.clone(),
+        options.free_space,
+        event_tx.clone(),
+        Arc::clone(&wake),
+        Arc::clone(&recording),
+    );
+    std::thread::Builder::new()
+        .name("contomo-storage".to_owned())
+        .spawn(move || storage.run(&store_rx))?;
+    let link = DeviceLink {
+        frames: frame_tx,
+        oldest: frame_rx.clone(),
+        notes: note_tx,
+        store: store_tx.clone(),
+        recording: Arc::clone(&recording),
+        reconnect_wait: options.reconnect_wait,
+    };
     std::thread::Builder::new()
         .name("contomo-device".to_owned())
-        .spawn(move || device_thread(&device_rx, &frame_tx, &drop_rx))?;
+        .spawn(move || device_thread(&device_rx, &link))?;
     std::thread::Builder::new()
         .name("contomo-processing".to_owned())
         .spawn(move || {
-            let mut engine = Processing::new(options, event_tx, device_tx, Box::new(wake));
-            engine.run(&command_rx, &frame_rx);
+            let mut engine =
+                Processing::new(options, event_tx, device_tx, store_tx, recording, wake);
+            engine.run(&command_rx, &frame_rx, &note_rx);
         })?;
     Ok(EngineHandle {
         commands: command_tx,
@@ -267,6 +375,7 @@ pub fn spawn_with(
 enum Source {
     Replay(ReplayDevice),
     Sim(SimDevice),
+    Tcp(TcpDevice),
 }
 
 impl Source {
@@ -274,7 +383,13 @@ impl Source {
         match self {
             Self::Replay(d) => d,
             Self::Sim(d) => d,
+            Self::Tcp(d) => d,
         }
+    }
+
+    /// 지금 재는 것인가. 저장한 데이터의 재생은 아니다.
+    fn is_live(&self) -> bool {
+        !matches!(self, Self::Replay(_))
     }
 }
 
@@ -290,20 +405,36 @@ enum DeviceCommand {
 }
 
 /// 장치 스레드가 처리 스레드에 보내는 것
+/// 장치 스레드가 내보내는 길
+struct DeviceLink {
+    frames: Sender<DeviceMessage>,
+    /// `frames`의 받는 쪽. 가득 차면 가장 오래된 것을 여기서 꺼내 버린다.
+    oldest: Receiver<DeviceMessage>,
+    notes: Sender<DeviceNote>,
+    store: Sender<StoreCommand>,
+    /// 받는 프레임을 모두 저장하는 중인지
+    recording: Arc<AtomicBool>,
+    reconnect_wait: Duration,
+}
+
+/// 버리면 안 되는 알림
+enum DeviceNote {
+    Link(LinkState),
+    Stats(LinkStats),
+}
+
 enum DeviceMessage {
-    Frame(RawFrame),
+    Frame(Arc<RawFrame>),
     /// 끝까지 재생했다
     Finished,
     Failed(String),
 }
 
-fn device_thread(
-    commands: &Receiver<DeviceCommand>,
-    frames: &Sender<DeviceMessage>,
-    oldest: &Receiver<DeviceMessage>,
-) {
+fn device_thread(commands: &Receiver<DeviceCommand>, link: &DeviceLink) {
+    let (frames, oldest) = (&link.frames, &link.oldest);
     let mut source: Option<Box<Source>> = None;
     let mut playing = false;
+    let mut stats = LinkStats::default();
     // 처리가 밀려 채널이 차 있으면 가장 오래된 것을 버리고 넣는다
     let send = |message: DeviceMessage| -> bool {
         match frames.try_send(message) {
@@ -319,7 +450,12 @@ fn device_thread(
     loop {
         // 재생 중이 아니면 명령을 기다리고, 재생 중이면 밀린 명령만 처리한다
         let next = if playing {
-            commands.try_recv().ok()
+            match commands.try_recv() {
+                Ok(command) => Some(command),
+                Err(TryRecvError::Empty) => None,
+                // 처리 스레드가 끝났다. 측정 중이어도 여기서 끝낸다.
+                Err(TryRecvError::Disconnected) => return,
+            }
         } else {
             match commands.recv() {
                 Ok(command) => Some(command),
@@ -339,12 +475,24 @@ fn device_thread(
                     {
                         replay.rewind();
                     }
-                    let started = src.device().start(AcqMode::Continuous);
+                    let mut started = src.device().start(AcqMode::Continuous);
+                    // 멈춰 있는 동안 끊겼으면 다시 연결하고 시작한다
+                    if matches!(started, Err(DeviceError::Disconnected(_)))
+                        && let Source::Tcp(tcp) = src
+                    {
+                        started = tcp
+                            .recover(RECONNECT_ATTEMPTS, link.reconnect_wait)
+                            .and_then(|_| tcp.start(AcqMode::Continuous));
+                    }
                     playing = started.is_ok();
                     started
                 }
-                (DeviceCommand::Pause, _) => {
+                (DeviceCommand::Pause, src) => {
                     playing = false;
+                    // 장치가 계속 보내지 않게 한다. 끊겨 있으면 다음에 시작할 때 다시 연결한다.
+                    if let Some(Source::Tcp(tcp)) = src {
+                        let _ = tcp.stop();
+                    }
                     Ok(())
                 }
                 (DeviceCommand::Seek(position), Some(Source::Replay(replay))) => {
@@ -375,8 +523,52 @@ fn device_thread(
             continue;
         };
         let message = match src.device().next_frame(Duration::from_millis(20)) {
-            Ok(frame) => DeviceMessage::Frame(frame),
+            Ok(frame) => {
+                let frame = Arc::new(frame);
+                // 저장 스레드에는 하나도 빠뜨리지 않고 보낸다
+                if src.is_live()
+                    && link.recording.load(Ordering::SeqCst)
+                    && link
+                        .store
+                        .send(StoreCommand::Frame(Arc::clone(&frame)))
+                        .is_err()
+                {
+                    return;
+                }
+                if let Source::Tcp(tcp) = src
+                    && tcp.stats() != stats
+                {
+                    stats = tcp.stats();
+                    if link.notes.send(DeviceNote::Stats(stats)).is_err() {
+                        return;
+                    }
+                }
+                DeviceMessage::Frame(frame)
+            }
             Err(DeviceError::Timeout) => continue,
+            // 연결이 끊기면 세 번까지 다시 연결한다(DEV-06). 그때까지 받은 프레임은 이미
+            // 저장 스레드로 갔다.
+            Err(DeviceError::Disconnected(reason)) if matches!(src, Source::Tcp(_)) => {
+                let Source::Tcp(tcp) = src else {
+                    continue;
+                };
+                let lost = DeviceNote::Link(LinkState::Lost(reason));
+                let after = match tcp.recover(RECONNECT_ATTEMPTS, link.reconnect_wait) {
+                    Ok(attempt) => LinkState::Restored { attempt },
+                    Err(e) => {
+                        playing = false;
+                        LinkState::GaveUp(e.to_string())
+                    }
+                };
+                stats = tcp.stats();
+                let sent = [lost, DeviceNote::Link(after), DeviceNote::Stats(stats)]
+                    .into_iter()
+                    .all(|note| link.notes.send(note).is_ok());
+                if !sent {
+                    return;
+                }
+                continue;
+            }
             Err(DeviceError::EndOfData) => {
                 playing = false;
                 DeviceMessage::Finished
@@ -396,7 +588,7 @@ fn device_thread(
 struct Live {
     geometry: ProbeGeometry,
     /// 마지막으로 받은 프레임. 조건이 바뀌면 이것을 다시 처리한다(PRC-07).
-    raw: Option<RawFrame>,
+    raw: Option<Arc<RawFrame>>,
     record: CalibrationRecord,
     /// 자동 교정 경고가 떠 있는가
     warned: bool,
@@ -413,7 +605,10 @@ struct Processing {
     options: EngineOptions,
     events: Sender<Event>,
     device: Sender<DeviceCommand>,
-    wake: Box<dyn Fn() + Send>,
+    store: Sender<StoreCommand>,
+    /// 받는 프레임을 모두 저장하는 중인지. 장치 스레드가 본다.
+    recording: Arc<AtomicBool>,
+    wake: Arc<dyn Fn() + Send + Sync>,
     project: Option<Project>,
     live: Option<Live>,
     params: ProcessingParams,
@@ -460,12 +655,16 @@ impl Processing {
         options: EngineOptions,
         events: Sender<Event>,
         device: Sender<DeviceCommand>,
-        wake: Box<dyn Fn() + Send>,
+        store: Sender<StoreCommand>,
+        recording: Arc<AtomicBool>,
+        wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
         Self {
             options,
             events,
             device,
+            store,
+            recording,
             wake,
             project: None,
             live: None,
@@ -490,7 +689,12 @@ impl Processing {
         self.emit(Event::Failed(reason.to_string()));
     }
 
-    fn run(&mut self, commands: &Receiver<Command>, frames: &Receiver<DeviceMessage>) {
+    fn run(
+        &mut self,
+        commands: &Receiver<Command>,
+        frames: &Receiver<DeviceMessage>,
+        notes: &Receiver<DeviceNote>,
+    ) {
         while !self.closed {
             select! {
                 recv(commands) -> command => match command {
@@ -507,6 +711,19 @@ impl Processing {
                 },
                 recv(frames) -> message => match message {
                     Ok(message) => self.on_device(message),
+                    Err(_) => return,
+                },
+                recv(notes) -> note => match note {
+                    Ok(DeviceNote::Stats(stats)) => self.emit(Event::LinkStats(stats)),
+                    Ok(DeviceNote::Link(state)) => {
+                        let gave_up = matches!(state, LinkState::GaveUp(_));
+                        self.emit(Event::Link(state));
+                        if gave_up {
+                            // 장치 스레드는 이미 멈췄다
+                            self.playing = false;
+                            self.emit_playback(false);
+                        }
+                    }
                     Err(_) => return,
                 },
             }
@@ -526,6 +743,9 @@ impl Processing {
             Command::Open(path) => self.open(&path),
             Command::Save(path) => self.save(&path),
             Command::UseSimulator(probe) => self.use_simulator(probe),
+            Command::Connect(address) => self.connect(&address),
+            Command::SaveFrame => self.save_frame(),
+            Command::Record(on) => self.record(on),
             Command::Play => {
                 self.playing = true;
                 self.tell_device(DeviceCommand::Play);
@@ -588,6 +808,12 @@ impl Processing {
         }
     }
 
+    fn tell_store(&mut self, command: StoreCommand) {
+        if self.store.send(command).is_err() {
+            self.closed = true;
+        }
+    }
+
     fn pause(&mut self) {
         if self.playing {
             self.playing = false;
@@ -626,6 +852,10 @@ impl Processing {
 
     fn emit_calibrated(&mut self) {
         if let Some(record) = self.current_record() {
+            // 연속 저장하는 프레임에 붙일 교정을 저장 스레드도 알아야 한다
+            if self.live.is_some() {
+                self.tell_store(StoreCommand::Calibration(record));
+            }
             self.emit(Event::Calibrated(record));
         }
     }
@@ -670,6 +900,7 @@ impl Processing {
         self.live = None;
         self.selected = 0;
         self.playing = false;
+        self.stop_recording();
         self.tell_device(DeviceCommand::Load(Box::new(Source::Replay(device))));
         self.emit(Event::Loaded {
             source: path.to_owned(),
@@ -692,16 +923,7 @@ impl Processing {
         if let Err(reason) = device.configure(&self.acquisition) {
             return self.fail(reason);
         }
-        self.params.center = info.geometry.nominal_freq();
-        self.project = None;
-        self.live = Some(Live {
-            geometry: info.geometry.clone(),
-            raw: None,
-            record: CalibrationRecord::bare(Calibration::nominal()),
-            warned: false,
-        });
-        self.selected = 0;
-        self.playing = false;
+        self.begin_live(&info);
         self.tell_device(DeviceCommand::Load(Box::new(Source::Sim(device))));
         self.emit(Event::Simulating {
             probe,
@@ -714,9 +936,84 @@ impl Processing {
         self.emit_playback(false);
     }
 
+    /// 실시간 측정을 새 장치로 시작할 준비를 한다.
+    fn begin_live(&mut self, info: &DeviceInfo) {
+        self.params.center = info.geometry.nominal_freq();
+        self.project = None;
+        self.live = Some(Live {
+            geometry: info.geometry.clone(),
+            raw: None,
+            record: CalibrationRecord::bare(Calibration::nominal()),
+            warned: false,
+        });
+        self.selected = 0;
+        self.playing = false;
+        self.stop_recording();
+        self.tell_store(StoreCommand::Begin {
+            geometry: Box::new(info.geometry.clone()),
+            name: info.model.clone(),
+        });
+    }
+
+    fn stop_recording(&mut self) {
+        if self.recording.swap(false, Ordering::SeqCst) {
+            self.emit(Event::Recording(false));
+        }
+    }
+
+    /// TCP 장치에 연결한다(DEV-04). 응답이 없으면 몇 초 기다린 뒤 실패한다.
+    fn connect(&mut self, address: &str) {
+        let mut device = match TcpDevice::connect(address) {
+            Ok(device) => device,
+            Err(reason) => return self.fail(format!("{address}: {reason}")),
+        };
+        let info = device.info().clone();
+        self.acquisition = info.limits.clamp(&self.acquisition);
+        if let Err(reason) = device.configure(&self.acquisition) {
+            return self.fail(reason);
+        }
+        self.begin_live(&info);
+        self.tell_device(DeviceCommand::Load(Box::new(Source::Tcp(device))));
+        self.emit(Event::Connected {
+            address: address.to_owned(),
+            model: info.model,
+            n_pairs: info.geometry.pair_count() as u32,
+            limits: info.limits,
+            acquisition: self.acquisition,
+        });
+        self.emit_calibrated();
+        self.emit_playback(false);
+    }
+
+    /// 지금 보는 프레임을 그때의 교정과 함께 스캔으로 저장한다(UI-05).
+    fn save_frame(&mut self) {
+        let Some(live) = &self.live else {
+            return self.fail("실시간 측정에서만 프레임을 저장한다");
+        };
+        let Some(frame) = live.raw.clone() else {
+            return self.fail("저장할 프레임이 아직 없다. 측정을 시작한 뒤 저장한다");
+        };
+        let record = live.record;
+        self.tell_store(StoreCommand::Scan { frame, record });
+    }
+
+    /// 받는 프레임을 모두 저장하기 시작하거나 그만둔다.
+    fn record(&mut self, on: bool) {
+        let Some(record) = self.live.as_ref().map(|live| live.record) else {
+            return self.fail("실시간 측정에서만 프레임을 저장한다");
+        };
+        self.tell_store(StoreCommand::Calibration(record));
+        if self.recording.swap(on, Ordering::SeqCst) != on {
+            self.emit(Event::Recording(on));
+        }
+    }
+
     fn save(&mut self, path: &Path) {
+        if self.live.is_some() {
+            // 측정 중에 저장한 스캔은 저장 스레드가 작업 폴더에서 묶는다
+            return self.tell_store(StoreCommand::Pack(path.to_owned()));
+        }
         let Some(project) = &self.project else {
-            // 실시간 측정의 저장은 3단계(UI-05)에서 만든다
             return self.fail("저장할 프로젝트가 없다");
         };
         match contomo_io::save_project(path, project) {

@@ -232,6 +232,7 @@ impl Storage {
             }
         };
         let scans = recovered.project.scans.len();
+        let mut moved = None;
         if scans > 0 {
             let folder = root.join("recovered");
             let name = dir
@@ -247,15 +248,19 @@ impl Storage {
                 // 옮기지 못했으면 폴더를 그대로 둔다. 다음에 다시 해 본다.
                 return self.fail(format!("{}: {reason}", path.display()));
             }
+            moved = Some(path);
+        }
+        drop(lock);
+        if let Err(reason) = std::fs::remove_dir_all(dir) {
+            self.fail(format!("{}: {reason}", dir.display()));
+        }
+        // 폴더를 지운 뒤에 알린다. 알림을 받았을 때는 옮기는 일이 다 끝나 있어야 한다.
+        if let Some(path) = moved {
             self.emit(Event::Recovered {
                 path,
                 scans,
                 incomplete: recovered.incomplete,
             });
-        }
-        drop(lock);
-        if let Err(reason) = std::fs::remove_dir_all(dir) {
-            self.fail(format!("{}: {reason}", dir.display()));
         }
     }
 

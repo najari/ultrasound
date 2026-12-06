@@ -1,0 +1,10 @@
+[package]
+name = "contomo-core"
+description = "자료형과 단위. 입출력이 없고 다른 크레이트에 의존하지 않는다."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

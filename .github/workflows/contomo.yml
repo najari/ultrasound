@@ -1,0 +1,49 @@
+# ConTomo의 병합 조건(PRD 7.4절)을 돌린다.
+# 2026-12-06에 작성했고 GitHub에서 실행해 확인하지 않았다. Ubuntu의 패키지 목록은 추정이다.
+name: contomo
+
+on:
+  push:
+    paths:
+      - "contomo/**"
+      - ".github/workflows/contomo.yml"
+  pull_request:
+    paths:
+      - "contomo/**"
+      - ".github/workflows/contomo.yml"
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: contomo
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Linux 빌드에 필요한 패키지
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+      - name: rust-toolchain.toml의 툴체인 설치
+        run: rustup toolchain install
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # GPU가 없는 실행기에서는 GPU 시험이 건너뛰어진다
+      - run: cargo test --workspace --locked
+
+  deny:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: contomo/Cargo.toml

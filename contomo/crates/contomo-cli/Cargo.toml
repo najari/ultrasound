@@ -1,0 +1,12 @@
+[package]
+name = "contomo-cli"
+description = "화면 없는 일괄 처리와 회귀 시험."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

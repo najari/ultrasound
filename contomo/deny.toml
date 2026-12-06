@@ -1,0 +1,53 @@
+# cargo-deny 설정. PRD NFR-14와 7.4절의 병합 조건이다.
+#   cargo deny check
+
+[graph]
+# NFR-07의 대상 운영체제. macOS는 빌드만 유지한다.
+targets = [
+    "x86_64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+]
+
+[advisories]
+version = 2
+yanked = "deny"
+# 관리가 끝난 크레이트는 우리가 직접 의존하는 것만 막는다. 간접 의존(예: eframe의 접근성
+# 기능이 Linux에서 끌어오는 zbus 5의 하위 크레이트)은 상위 크레이트가 올려야 풀린다.
+# 보안 취약점 권고는 이 설정과 무관하게 모두 막는다.
+unmaintained = "workspace"
+
+[licenses]
+version = 2
+confidence-threshold = 0.9
+# PRD NFR-14가 허용한 라이선스
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "Zlib",
+    "MPL-2.0",
+]
+# 목록에는 있으나 지금 의존 크레이트에 없는 라이선스는 경고하지 않는다
+unused-allowed-license = "allow"
+# NFR-14의 목록에 없는 라이선스. eframe과 wgpu가 반드시 끌어오는 크레이트 둘에만 허용한다.
+# 둘 다 허용적 라이선스이며, PRD NFR-14에 추가해야 한다(docs/spike.md).
+exceptions = [
+    { allow = ["ISC"], crate = "libloading" },
+    { allow = ["Unicode-3.0"], crate = "unicode-ident" },
+]
+
+# 워크스페이스의 크레이트는 배포하지 않으며(publish = false), 라이선스는 PRD 10절의 미결 사항이다.
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# 워크스페이스 안의 경로 의존은 버전을 적지 않는다
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

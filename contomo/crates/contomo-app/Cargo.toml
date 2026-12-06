@@ -1,0 +1,30 @@
+[package]
+name = "contomo-app"
+description = "eframe 앱. egui에 의존하는 크레이트는 이것 하나다."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# 아직 시험이 없는 자리 표시용 실행 파일이다. 시험 대상으로 두면 cargo가 예제만 쓰는
+# 개발용 의존성을 쓰지 않는 것으로 잘못 경고한다. 1단계에서 화면 코드를 넣을 때 지운다.
+[[bin]]
+name = "contomo-app"
+path = "src/main.rs"
+test = false
+
+# 0단계에서는 예제 프로그램만 이 크레이트들을 쓴다. 화면을 만들기 시작하는 1단계에서
+# 필요한 것을 [dependencies]로 옮긴다.
+[dev-dependencies]
+contomo-recon.workspace = true
+contomo-render.workspace = true
+crossbeam-channel.workspace = true
+eframe.workspace = true
+egui_plot.workspace = true
+glam.workspace = true
+image.workspace = true
+pollster.workspace = true
+wgpu.workspace = true

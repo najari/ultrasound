@@ -1,0 +1,15 @@
+[package]
+name = "contomo-render"
+description = "볼륨과 단면 렌더링."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+glam.workspace = true
+wgpu.workspace = true

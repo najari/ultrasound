@@ -1,0 +1,41 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+# 버전 규칙은 PRD 7.1절을 따른다. wgpu는 egui-wgpu 0.38이 요구하는 30.x에 맞춘다.
+[workspace.dependencies]
+contomo-recon = { path = "crates/contomo-recon" }
+contomo-render = { path = "crates/contomo-render" }
+
+bytemuck = { version = "1.25", features = ["derive"] }
+crossbeam-channel = "0.5"
+eframe = { version = "0.38.0", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "wayland",
+    "wgpu",
+    "x11",
+] }
+egui_plot = "0.39.0"
+glam = "0.34"
+image = { version = "0.25", default-features = false, features = ["png"] }
+pollster = "1.0"
+wgpu = "30"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+
+[profile.release]
+debug = "line-tables-only"

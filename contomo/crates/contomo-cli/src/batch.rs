@@ -24,6 +24,7 @@ pub fn import_pk266(
         },
         calibrations: Vec::new(),
         scans,
+        maps: Vec::new(),
     };
     contomo_io::save_project(output, &project).map_err(|e| e.to_string())?;
     Ok(project.scans.len())

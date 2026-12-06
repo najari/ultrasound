@@ -6,7 +6,10 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use contomo_app::engine::{Backend, Command, Event, LinkState, ScanSummary, TraceView, VolumeView};
+use contomo_app::engine::{
+    Backend, Command, Compound, Event, LinkState, MapSpec, MapView, ScanSummary, TraceView,
+    VolumeView,
+};
 use contomo_app::i18n::Lang;
 use contomo_app::state::{Action, AppState, Density, FontSource, Settings, Tab};
 use contomo_app::storage::DiskState;
@@ -138,12 +141,13 @@ fn ui_01_five_tabs_switch() {
         harness.run();
         assert_eq!(harness.state().tab, tab, "{label}");
     }
-    // 아직 만들지 않은 화면은 그 사실을 보여 준다
+    // 격자를 만들기 전의 맵 화면은 할 일을 알려 준다
     harness.get_by_label("맵").click();
     harness.run();
     assert!(
         harness
-            .query_by_label("맵 화면은 4단계에서 만든다.")
+            .query_all_by_label("장치를 연결하고 격자를 만들면 칸마다 잴 수 있다")
+            .next()
             .is_some()
     );
 }
@@ -611,6 +615,54 @@ fn render_screens_to_png() {
         eprintln!("{}", path.display());
     }
 
+    // 맵 화면: 실제 처리 스레드로 시뮬레이터의 5 × 3칸 격자를 재서 그린다
+    {
+        let engine = contomo_app::engine::spawn(|| {}).unwrap();
+        let (font, bytes) = fonts::load();
+        let mut state = AppState::new(Settings::default(), font);
+        let wait = std::time::Duration::from_secs(60);
+        let send = |command: Command| engine.commands.send(command).unwrap();
+        send(Command::UseSimulator(SimProbe::Matrix4x8));
+        send(Command::DefineMap(MapSpec::default()));
+        for cell in 1..=15usize {
+            send(Command::MapMeasure);
+            loop {
+                let event = engine.events.recv_timeout(wait).unwrap();
+                let done = matches!(&event, Event::Map(view) if view.map.measured() == cell);
+                // 작업 폴더를 정하지 않아 저장은 되지 않는다. 그 오류는 그림에 넣지 않는다.
+                if !matches!(event, Event::Failed(_)) {
+                    state.apply(event);
+                }
+                if done {
+                    break;
+                }
+            }
+        }
+        send(Command::MapSelect { col: 1, row: 1 });
+        while let Ok(event) = engine
+            .events
+            .recv_timeout(std::time::Duration::from_millis(500))
+        {
+            if !matches!(event, Event::Failed(_)) {
+                state.apply(event);
+            }
+        }
+        state.tab = Tab::Map;
+        let mut harness = Harness::builder()
+            .with_size([WIDTH, HEIGHT])
+            .wgpu()
+            .with_context_setup(move |ctx| {
+                if let Some(bytes) = bytes {
+                    fonts::install(ctx, bytes);
+                }
+            })
+            .build_ui_state(|ui, state: &mut AppState| ui::draw(ui, state), state);
+        harness.run();
+        let path = out.join("map-ko.png");
+        harness.render().unwrap().save(&path).unwrap();
+        eprintln!("{}", path.display());
+    }
+
     // 공개 데이터가 내려받아져 있으면 실제 처리 스레드로 한 줄을 열어 그린다
     let csv = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../../data/bam-pk266/Pk266_Shear_X001-X201_Y041_Rot00.csv");
@@ -795,4 +847,206 @@ fn dev_04_settings_connect_to_a_tcp_device() {
             .query_by_label_contains("저장하지 않은 측정을 파일로 옮겨 두었다")
             .is_some()
     );
+}
+
+/// 3 × 2칸 격자의 맵 상태. `measured`칸을 쟀고 합성 볼륨이 있다.
+fn map_view(measured: usize, current: (u32, u32)) -> MapView {
+    use contomo_core::{Position, ScanMap, Volume, VolumeGrid};
+    let mm = Meters::from_mm;
+    let mut map = ScanMap::new("맵", (mm(0.0), mm(0.0)), (mm(100.0), mm(100.0)), 3, 2).unwrap();
+    let mut at = Some((0, 0));
+    for index in 0..measured {
+        let (col, row) = at.unwrap();
+        map.set_cell(col, row, Some(index)).unwrap();
+        at = map.next_in_path(col, row);
+    }
+    // 600 × 300 × 500 mm, 저면 300 mm. 오른쪽 끝의 열들은 아무것도 없어 판독 불가다.
+    let grid = VolumeGrid::new(
+        60,
+        30,
+        50,
+        mm(10.0),
+        Position {
+            x: mm(-195.0),
+            y: mm(-95.0),
+            z: mm(5.0),
+        },
+    )
+    .unwrap();
+    let mut data = vec![0.001f32; grid.voxel_count()];
+    for iy in 0..30 {
+        for ix in 0..50 {
+            data[grid.index(ix, iy, 30)] = 1.0;
+        }
+    }
+    let volume = Volume::new(grid, data).unwrap();
+    let thickness = thickness_map(&volume, &VolumeThicknessParams::default());
+    MapView {
+        map,
+        current,
+        volume: (measured > 0).then(|| Arc::new(volume)),
+        thickness: (measured > 0).then(|| Arc::new(thickness)),
+        coverage: Arc::new(vec![1; 60 * 30]),
+        compound: Compound::Mean,
+        version: measured as u64,
+        editable: true,
+    }
+}
+
+fn map_state() -> AppState {
+    let mut state = live_state();
+    state.tab = Tab::Map;
+    state.outbox.clear();
+    state
+}
+
+#[test]
+fn ui_08_a_grid_is_defined_then_measured_cell_by_cell() {
+    let mut harness = harness(map_state());
+    harness.run();
+    // 격자를 정한다. 값은 정해진 범위 안에서만 바뀐다.
+    for label in ["열 수", "행 수", "X 간격", "Y 간격"] {
+        assert!(
+            harness.query_all_by_label(label).next().is_some(),
+            "{label}"
+        );
+    }
+    harness.get_by_label("격자 만들기").click();
+    harness.run();
+    assert_eq!(
+        harness.state().outbox,
+        [Action::Engine(Command::DefineMap(MapSpec::default()))]
+    );
+
+    // 엔진이 빈 격자를 알린다. 첫 칸부터 잰다.
+    harness.state_mut().outbox.clear();
+    harness
+        .state_mut()
+        .apply(Event::Map(Arc::new(map_view(0, (0, 0)))));
+    harness.run();
+    assert!(harness.query_all_by_label("열 1 · 행 1").next().is_some());
+    assert!(harness.query_all_by_label("0 / 6").next().is_some());
+    let measure = harness.get_by_label("이 칸 측정");
+    assert!(measure.rect().height() >= 44.0);
+    measure.click();
+    harness.run();
+    assert_eq!(
+        harness.state().outbox,
+        [Action::Engine(Command::MapMeasure)]
+    );
+
+    // 두 칸을 잰 뒤: 셋째 칸(열 3)에 와 있다. 두께 지도와 단면이 보인다.
+    harness.state_mut().outbox.clear();
+    harness
+        .state_mut()
+        .apply(Event::Map(Arc::new(map_view(2, (2, 0)))));
+    harness.run();
+    assert!(harness.query_all_by_label("열 3 · 행 1").next().is_some());
+    assert!(harness.query_all_by_label("2 / 6").next().is_some());
+    assert!(harness.query_by_label("격자와 두께 지도").is_some());
+    assert!(harness.query_by_label("지금 칸의 단면 · X–Z").is_some());
+    assert!(
+        harness
+            .query_by_label_contains("빗금은 판독 불가")
+            .is_some()
+    );
+    assert!(harness.state().map.thickness.is_some());
+    assert!(harness.state().map.section.is_some());
+
+    // 재는 순서대로 앞뒤 칸으로 간다. 행이 바뀌면 방향이 바뀐다.
+    harness.get_by_label("이전 칸").click();
+    harness.run();
+    harness.get_by_label("다음 칸").click();
+    harness.run();
+    assert_eq!(
+        harness.state().outbox,
+        [
+            Action::Engine(Command::MapSelect { col: 1, row: 0 }),
+            Action::Engine(Command::MapSelect { col: 2, row: 1 })
+        ]
+    );
+    // 화살표로도 칸을 옮긴다. 격자 밖으로는 나가지 않는다.
+    harness.state_mut().outbox.clear();
+    harness.key_press(egui::Key::ArrowUp);
+    harness.run();
+    harness.key_press(egui::Key::ArrowRight);
+    harness.run();
+    assert_eq!(
+        harness.state().outbox,
+        [Action::Engine(Command::MapSelect { col: 2, row: 1 })]
+    );
+}
+
+#[test]
+fn ui_08_a_cell_is_deleted_and_the_recompounding_can_be_cancelled() {
+    let mut harness = harness(map_state());
+    // 잰 칸(열 2)에 와 있다
+    harness
+        .state_mut()
+        .apply(Event::Map(Arc::new(map_view(3, (1, 0)))));
+    harness.run();
+    harness.get_by_label("칸 삭제").click();
+    harness.run();
+    assert_eq!(
+        harness.state().outbox,
+        [Action::Engine(Command::MapDelete { col: 1, row: 0 })]
+    );
+
+    // 다시 합성하는 동안 진행률이 나오고 그만둘 수 있다
+    harness.state_mut().outbox.clear();
+    harness.state_mut().apply(Event::MapProgress(Some((1, 2))));
+    harness.run();
+    assert!(harness.query_by_label("다시 합성하는 중 1 / 2").is_some());
+    harness.get_by_label("그만두기").click();
+    harness.run();
+    assert_eq!(
+        harness.state().outbox,
+        [Action::Engine(Command::CancelRebuild)]
+    );
+    harness.state_mut().apply(Event::MapProgress(None));
+    harness.run();
+    assert!(harness.query_by_label("그만두기").is_none());
+
+    // 저장한 프로젝트의 맵은 볼 수만 있다
+    let mut stored = map_view(3, (1, 0));
+    stored.editable = false;
+    harness.state_mut().outbox.clear();
+    harness.state_mut().apply(Event::Map(Arc::new(stored)));
+    harness.run();
+    assert!(
+        harness
+            .query_by_label("저장한 프로젝트의 맵이다. 볼 수만 있다")
+            .is_some()
+    );
+    harness.get_by_label("칸 삭제").click();
+    harness.get_by_label("이 칸 측정").click();
+    harness.run();
+    assert!(harness.state().outbox.is_empty());
+}
+
+#[test]
+fn ui_10_holding_a_step_button_keeps_changing_the_value() {
+    let mut harness = harness(map_state());
+    harness.run();
+    assert_eq!(harness.state().map.spec.cols, 5);
+    // 맵 화면의 첫 "+"는 "열 수"의 것이다. 누른 채로 2초 남짓 둔다. 0.5초 뒤부터 0.1초마다
+    // 값이 바뀐다.
+    let plus = harness
+        .get_all_by_label("+")
+        .next()
+        .unwrap()
+        .rect()
+        .center();
+    harness.drag_at(plus);
+    for _ in 0..150 {
+        harness.step();
+    }
+    harness.drop_at(plus);
+    harness.run();
+    let cols = harness.state().map.spec.cols;
+    assert!(cols >= 9, "한 번 눌러 {cols}열이 됐다");
+    // 한 번 눌렀다 떼면 하나만 바뀐다
+    harness.get_all_by_label("+").next().unwrap().click();
+    harness.run();
+    assert_eq!(harness.state().map.spec.cols, cols + 1);
 }

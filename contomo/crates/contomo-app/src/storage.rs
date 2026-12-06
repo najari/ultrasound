@@ -10,7 +10,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use contomo_core::{CalibrationRecord, ProbeGeometry, ProjectInfo, RawFrame, Scan};
+use contomo_core::{
+    CalibrationRecord, ProbeGeometry, ProjectInfo, RawFrame, Scan, ScanMap, ScanPlacement,
+};
 use contomo_io::WorkDir;
 use crossbeam_channel::{Receiver, Sender};
 
@@ -62,6 +64,18 @@ pub(crate) enum StoreCommand {
     },
     /// 저장한 스캔을 프로젝트 파일로 묶는다.
     Pack(PathBuf),
+    /// 새 격자 스캔을 시작한다. 칸이 모두 빈 격자를 준다.
+    MapDefine(ScanMap),
+    /// 격자의 한 칸을 잰 프레임. 스캔으로 저장하고 칸이 그 스캔을 가리키게 한다.
+    MapCell {
+        col: u32,
+        row: u32,
+        frame: Arc<RawFrame>,
+        record: CalibrationRecord,
+        placement: ScanPlacement,
+    },
+    /// 격자의 한 칸을 비운다. 스캔은 지우지 않는다.
+    MapClear { col: u32, row: u32 },
 }
 
 /// 쓰고 있는 작업 폴더 하나
@@ -71,6 +85,8 @@ struct Session {
     lock: File,
     /// 마지막으로 쓴 교정과 그 번호
     last: Option<(CalibrationRecord, usize)>,
+    /// 이 작업 폴더에 쓴 맵의 수
+    maps: usize,
 }
 
 pub(crate) struct Storage {
@@ -86,6 +102,9 @@ pub(crate) struct Storage {
     name: String,
     record: Option<CalibrationRecord>,
     session: Option<Session>,
+    /// 지금 재는 격자와, 작업 폴더에서의 그 번호(한 칸이라도 쓴 뒤에 정해진다). 칸은 작업
+    /// 폴더의 스캔 번호를 가리킨다.
+    map: Option<(Option<usize>, ScanMap)>,
     serial: u32,
     disk: DiskState,
 }
@@ -121,6 +140,7 @@ impl Storage {
             name: String::new(),
             record: None,
             session: None,
+            map: None,
             serial: 0,
             disk: DiskState::Ok,
         }
@@ -142,6 +162,7 @@ impl Storage {
             match command {
                 StoreCommand::Begin { geometry, name } => {
                     self.park();
+                    self.map = None;
                     self.geometry = Some(*geometry);
                     self.name = name;
                     // 저장한 스캔의 수는 화면이 장치를 바꿀 때 스스로 0으로 돌린다
@@ -150,10 +171,27 @@ impl Storage {
                 StoreCommand::Calibration(record) => self.record = Some(record),
                 StoreCommand::Frame(frame) => {
                     let record = self.record;
-                    self.store(&frame, record, false);
+                    self.store(&frame, record, false, None);
                 }
-                StoreCommand::Scan { frame, record } => self.store(&frame, Some(record), true),
+                StoreCommand::Scan { frame, record } => {
+                    self.store(&frame, Some(record), true, None);
+                }
                 StoreCommand::Pack(path) => self.pack(&path),
+                StoreCommand::MapDefine(map) => self.map = Some((None, map)),
+                StoreCommand::MapCell {
+                    col,
+                    row,
+                    frame,
+                    record,
+                    placement,
+                } => {
+                    let label = format!("맵 {}열 {}행", col + 1, row + 1);
+                    let stored = self.store(&frame, Some(record), true, Some((placement, label)));
+                    if let Some(scan) = stored {
+                        self.update_map(col, row, Some(scan));
+                    }
+                }
+                StoreCommand::MapClear { col, row } => self.update_map(col, row, None),
             }
         }
         // 화면이 닫혔다. 저장하지 않은 스캔이 있으면 프로젝트 파일로 옮겨 둔다.
@@ -270,6 +308,7 @@ impl Storage {
                 work,
                 lock,
                 last: None,
+                maps: 0,
             });
         }
         self.session
@@ -277,20 +316,56 @@ impl Storage {
             .ok_or_else(|| "작업 폴더를 만들지 못했다".to_owned())
     }
 
-    /// 프레임 하나를 스캔으로 저장한다. `exact`면 교정을 값이 같을 때만 다시 쓴다.
-    fn store(&mut self, frame: &Arc<RawFrame>, record: Option<CalibrationRecord>, exact: bool) {
+    /// 격자의 칸이 가리키는 스캔을 바꾸고 맵을 작업 폴더에 다시 쓴다.
+    fn update_map(&mut self, col: u32, row: u32, scan: Option<usize>) {
+        let (Some((number, map)), Some(session)) = (&mut self.map, &mut self.session) else {
+            return;
+        };
+        let written = map
+            .set_cell(col, row, scan)
+            .map_err(|e| e.to_string())
+            .and_then(|_| {
+                let index = *number.get_or_insert_with(|| {
+                    session.maps += 1;
+                    session.maps - 1
+                });
+                session
+                    .work
+                    .write_map(index, map)
+                    .map_err(|e| e.to_string())
+            });
+        if let Err(reason) = written {
+            self.fail(reason);
+        }
+    }
+
+    /// 프레임 하나를 스캔으로 저장하고 작업 폴더에서의 그 번호를 돌려준다. `exact`면 교정을
+    /// 값이 같을 때만 다시 쓴다. `placed`는 탐촉자를 댄 자리와 스캔의 이름이다.
+    fn store(
+        &mut self,
+        frame: &Arc<RawFrame>,
+        record: Option<CalibrationRecord>,
+        exact: bool,
+        placed: Option<(ScanPlacement, String)>,
+    ) -> Option<usize> {
+        let stop = |this: &Self, reason: &str| {
+            this.fail(reason);
+            None
+        };
         let Some(root) = self.root.clone() else {
-            return self.fail("작업 폴더가 정해지지 않아 저장할 수 없다");
+            return stop(self, "작업 폴더가 정해지지 않아 저장할 수 없다");
         };
         let Some(geometry) = self.geometry.clone() else {
-            return self.fail("측정 장치가 정해지지 않아 저장할 수 없다");
+            return stop(self, "측정 장치가 정해지지 않아 저장할 수 없다");
         };
         if let Err(reason) = std::fs::create_dir_all(&root) {
-            return self.fail(format!("{}: {reason}", root.display()));
+            return stop(self, &format!("{}: {reason}", root.display()));
         }
         if !self.disk_allows(&root) {
-            return self
-                .fail("저장 공간이 100 MB 아래여서 저장하지 않았다. 공간을 비운 뒤 다시 저장한다");
+            return stop(
+                self,
+                "저장 공간이 100 MB 아래여서 저장하지 않았다. 공간을 비운 뒤 다시 저장한다",
+            );
         }
         let written = (|| -> Result<usize, String> {
             let session = self.open_session(&root)?;
@@ -310,25 +385,32 @@ impl Storage {
                     }
                 },
             };
+            let (placement, label) = match placed {
+                Some((placement, label)) => (Some(placement), label),
+                None => (None, format!("측정 {:04}", session.work.scan_count() + 1)),
+            };
             let scan = Scan {
-                label: format!("측정 {:04}", session.work.scan_count() + 1),
+                label,
                 frame: RawFrame::clone(frame),
                 geometry,
-                placement: None,
+                placement,
                 note: String::new(),
                 calibration,
             };
-            session.work.append_scan(&scan).map_err(|e| e.to_string())?;
-            Ok(session.work.scan_count())
+            session.work.append_scan(&scan).map_err(|e| e.to_string())
         })();
         match written {
-            Ok(scans) => self.emit(Event::Stored { scans }),
+            Ok(index) => {
+                self.emit(Event::Stored { scans: index + 1 });
+                Some(index)
+            }
             Err(reason) => {
                 // 쓰지 못하면 연속 저장을 멈춘다. 프레임마다 같은 오류를 내지 않는다.
                 if self.recording.swap(false, Ordering::SeqCst) {
                     self.emit(Event::Recording(false));
                 }
                 self.fail(reason);
+                None
             }
         }
     }
@@ -346,6 +428,15 @@ impl Storage {
                 drop(session);
                 if let Err(reason) = std::fs::remove_dir_all(&dir) {
                     self.fail(format!("{}: {reason}", dir.display()));
+                }
+                // 묶은 스캔을 가리키던 칸은 새 작업 폴더에 없다. 격자를 비워 둔다.
+                if let Some((number, map)) = &mut self.map {
+                    *number = None;
+                    if let Ok(empty) =
+                        ScanMap::new(map.name(), map.origin(), map.step(), map.cols(), map.rows())
+                    {
+                        *map = empty;
+                    }
                 }
                 self.emit(Event::Saved(path.to_owned()));
                 self.emit(Event::Stored { scans: 0 });

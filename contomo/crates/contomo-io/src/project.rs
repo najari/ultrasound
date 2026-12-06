@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 
 use contomo_core::{
     Calibration, CalibrationMethod, CalibrationRecord, Element, Hertz, Meters, MetersPerSecond,
-    Pair, PairSet, Position, ProbeGeometry, Project, ProjectInfo, RawFrame, Scan, ScanPlacement,
-    Seconds, ThicknessReference, WaveMode,
+    Pair, PairSet, Position, ProbeGeometry, Project, ProjectInfo, RawFrame, Scan, ScanMap,
+    ScanPlacement, Seconds, ThicknessReference, WaveMode,
 };
 use serde::{Deserialize, Serialize};
 use zip::write::SimpleFileOptions;
@@ -26,7 +26,7 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 use crate::npy;
 
 /// 이 프로그램이 쓰는 형식 버전
-pub const FORMAT_VERSION: u32 = 2;
+pub const FORMAT_VERSION: u32 = 3;
 /// `manifest.json`의 `format` 값
 pub const FORMAT_NAME: &str = "contomo-project";
 
@@ -72,6 +72,58 @@ struct Manifest {
     calibrations: Vec<String>,
     /// 스캔 폴더의 경로
     scans: Vec<String>,
+    /// 맵 폴더의 경로. 형식 버전 3에서 생겼다.
+    #[serde(default)]
+    maps: Vec<String>,
+}
+
+/// `maps/NNNN/map.json`. 형식 버전 3에서 생겼다.
+#[derive(Serialize, Deserialize)]
+struct MapDto {
+    name: String,
+    /// 칸 (0, 0)의 가운데 `[x, y]`
+    origin_m: [f64; 2],
+    /// 칸 간격 `[x, y]`
+    step_m: [f64; 2],
+    cols: u32,
+    rows: u32,
+    /// 칸마다의 스캔 번호. `scans/0001`이 1이고 재지 않은 칸은 null이다. 순서는 `[행][열]`이다.
+    cells: Vec<Option<u32>>,
+}
+
+fn map_to_dto(map: &ScanMap) -> MapDto {
+    MapDto {
+        name: map.name().to_owned(),
+        origin_m: [map.origin().0.value(), map.origin().1.value()],
+        step_m: [map.step().0.value(), map.step().1.value()],
+        cols: map.cols(),
+        rows: map.rows(),
+        cells: map
+            .cells()
+            .iter()
+            .map(|cell| cell.map(|scan| scan as u32 + 1))
+            .collect(),
+    }
+}
+
+fn map_from_dto(dto: MapDto, entry: &str) -> Result<ScanMap, ProjectFileError> {
+    let mut cells = Vec::with_capacity(dto.cells.len());
+    for cell in dto.cells {
+        cells.push(match cell {
+            None => None,
+            Some(0) => return Err(invalid(entry, "스캔 번호는 1부터다")),
+            Some(number) => Some(number as usize - 1),
+        });
+    }
+    ScanMap::new(
+        dto.name,
+        (Meters::new(dto.origin_m[0]), Meters::new(dto.origin_m[1])),
+        (Meters::new(dto.step_m[0]), Meters::new(dto.step_m[1])),
+        dto.cols,
+        dto.rows,
+    )
+    .and_then(|map| map.with_cells(cells))
+    .map_err(|e| invalid(entry, e))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -397,6 +449,9 @@ fn write_archive(
     let scans: Vec<String> = (1..=project.scans.len())
         .map(|n| format!("scans/{n:04}"))
         .collect();
+    let maps: Vec<String> = (1..=project.maps.len())
+        .map(|n| format!("maps/{n:04}"))
+        .collect();
     let manifest = Manifest {
         format: FORMAT_NAME.to_owned(),
         format_version: FORMAT_VERSION,
@@ -409,6 +464,7 @@ fn write_archive(
         },
         calibrations: calibrations.clone(),
         scans: scans.clone(),
+        maps: maps.clone(),
     };
     zip.start_file("manifest.json", stored)?;
     zip.write_all(&to_json(&manifest, "manifest.json")?)
@@ -434,6 +490,12 @@ fn write_archive(
             scan.frame.samples(),
         )
         .map_err(|source| ProjectFileError::Npy { entry: raw, source })?;
+    }
+    for (dir, map) in maps.iter().zip(&project.maps) {
+        let entry = format!("{dir}/map.json");
+        zip.start_file(entry.as_str(), stored)?;
+        zip.write_all(&to_json(&map_to_dto(map), &entry)?)
+            .map_err(zip_io)?;
     }
     zip.finish()?;
     Ok(())
@@ -566,6 +628,12 @@ fn read_archive(input: impl Read + std::io::Seek) -> Result<Project, ProjectFile
         let raw = read_entry(&mut zip, &format!("{dir}/raw.npy"))?;
         scans.push(scan_from_bytes(&meta, &raw, dir)?);
     }
+    let mut maps = Vec::with_capacity(manifest.maps.len());
+    for dir in &manifest.maps {
+        let entry = format!("{dir}/map.json");
+        let dto: MapDto = from_json(&read_entry(&mut zip, &entry)?, &entry)?;
+        maps.push(map_from_dto(dto, &entry)?);
+    }
 
     let project = Project {
         info: ProjectInfo {
@@ -576,6 +644,7 @@ fn read_archive(input: impl Read + std::io::Seek) -> Result<Project, ProjectFile
         },
         calibrations,
         scans,
+        maps,
     };
     project
         .validate()
@@ -698,6 +767,19 @@ mod tests {
             },
             calibrations,
             scans: vec![single, array],
+            // 2 × 2칸 가운데 한 칸만 쟀다
+            maps: vec![
+                ScanMap::new(
+                    "북면",
+                    (Meters::from_mm(120.0), Meters::from_mm(400.0)),
+                    (Meters::from_mm(200.0), Meters::from_mm(100.0)),
+                    2,
+                    2,
+                )
+                .unwrap()
+                .with_cells(vec![Some(0), None, None, None])
+                .unwrap(),
+            ],
         }
     }
 
@@ -732,6 +814,7 @@ mod tests {
                 "calibration/0002.json",
                 "calibration/0003.json",
                 "manifest.json",
+                "maps/0001/map.json",
                 "scans/0001/meta.json",
                 "scans/0001/raw.npy",
                 "scans/0002/meta.json",
@@ -758,6 +841,7 @@ mod tests {
 
         project.info.note = "고친 비고".to_owned();
         project.scans.pop();
+        project.maps.clear();
         save_project(&path, &project).unwrap();
         assert_eq!(open_project(&path).unwrap(), project);
 
@@ -801,8 +885,9 @@ mod tests {
 
     #[test]
     fn dat_04_open_reads_format_version_1() {
-        // 버전 1의 교정에는 자리와 시각이 없고 자동 교정도 없다
+        // 버전 1의 교정에는 자리와 시각이 없고 자동 교정도 없다. 맵도 없다.
         let mut project = sample_project();
+        project.maps.clear();
         project.calibrations.truncate(2);
         project.calibrations[1].placement = None;
         project.calibrations[1].recorded_at_unix_s = None;
@@ -816,7 +901,7 @@ mod tests {
         let mut bytes = rewrite(&archive(&project), "manifest.json", |content| {
             String::from_utf8(content)
                 .unwrap()
-                .replace("\"format_version\": 2", "\"format_version\": 1")
+                .replace("\"format_version\": 3", "\"format_version\": 1")
                 .into_bytes()
         });
         bytes = rewrite(&bytes, "calibration/0001.json", strip);
@@ -825,19 +910,76 @@ mod tests {
     }
 
     #[test]
+    fn dat_04_open_reads_format_version_2() {
+        // 버전 2의 manifest.json에는 맵 목록이 없다
+        let mut project = sample_project();
+        project.maps.clear();
+        let bytes = rewrite(&archive(&project), "manifest.json", |content| {
+            let mut value: serde_json::Value = serde_json::from_slice(&content).unwrap();
+            let fields = value.as_object_mut().unwrap();
+            assert!(fields.remove("maps").is_some());
+            fields.insert("format_version".to_owned(), 2.into());
+            serde_json::to_vec(&value).unwrap()
+        });
+        assert_eq!(read_archive(Cursor::new(bytes)).unwrap(), project);
+    }
+
+    #[test]
     fn dat_04_open_refuses_a_newer_format() {
         let bytes = rewrite(&archive(&sample_project()), "manifest.json", |content| {
             String::from_utf8(content)
                 .unwrap()
-                .replace("\"format_version\": 2", "\"format_version\": 3")
+                .replace("\"format_version\": 3", "\"format_version\": 4")
                 .into_bytes()
         });
         assert!(matches!(
             read_archive(Cursor::new(bytes)),
             Err(ProjectFileError::NewerFormat {
-                found: 3,
-                supported: 2
+                found: 4,
+                supported: 3
             })
+        ));
+    }
+
+    #[test]
+    fn ui_08_a_map_must_point_at_scans_that_exist_and_have_a_placement() {
+        // 없는 스캔을 가리키는 칸
+        let bytes = rewrite(
+            &archive(&sample_project()),
+            "maps/0001/map.json",
+            |content| {
+                String::from_utf8(content)
+                    .unwrap()
+                    .replacen("1,", "9,", 1)
+                    .into_bytes()
+            },
+        );
+        assert!(matches!(
+            read_archive(Cursor::new(bytes)),
+            Err(ProjectFileError::Invalid { .. })
+        ));
+        // 자리를 모르는 스캔은 맵의 칸이 될 수 없다
+        let mut project = sample_project();
+        project.maps[0].set_cell(1, 0, Some(1)).unwrap();
+        let mut out = Cursor::new(Vec::new());
+        assert!(matches!(
+            write_archive(&mut out, &project),
+            Err(ProjectFileError::Invalid { .. })
+        ));
+        // 칸 수가 격자와 맞지 않는 파일
+        let bytes = rewrite(
+            &archive(&sample_project()),
+            "maps/0001/map.json",
+            |content| {
+                String::from_utf8(content)
+                    .unwrap()
+                    .replace("\"cols\": 2", "\"cols\": 3")
+                    .into_bytes()
+            },
+        );
+        assert!(matches!(
+            read_archive(Cursor::new(bytes)),
+            Err(ProjectFileError::Invalid { .. })
         ));
     }
 

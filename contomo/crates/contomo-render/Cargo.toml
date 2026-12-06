@@ -11,5 +11,10 @@ workspace = true
 
 [dependencies]
 bytemuck.workspace = true
+contomo-core.workspace = true
 glam.workspace = true
+thiserror.workspace = true
 wgpu.workspace = true
+
+[dev-dependencies]
+pollster.workspace = true

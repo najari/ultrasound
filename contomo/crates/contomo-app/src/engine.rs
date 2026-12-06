@@ -33,6 +33,11 @@ use crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError, bounded, s
 
 use crate::storage::{DiskState, Storage, StoreCommand};
 
+mod mapping;
+
+pub use contomo_recon::Compound;
+pub use mapping::{MapSpec, MapView};
+
 /// 처음 켰을 때의 재생 속도[프레임/초]
 pub const DEFAULT_RATE_HZ: f64 = 10.0;
 /// 재구성 영역의 가로와 세로(설계 문서 6.3절)
@@ -94,10 +99,13 @@ impl ProcessingParams {
 
     /// 어레이 프레임의 직접파 억제 조건
     fn direct_mute(&self, calibration: &Calibration) -> Option<DirectMute> {
+        // 억제하는 구간은 1.75주기다. 2.5주기로 두면 깊이 120 mm의 반사체가 7.5 mm 깊게
+        // 보였다. 얕은 에코의 앞부분이 억제 창에 잘려 포락선의 봉우리가 뒤로 밀리기 때문이다
+        // (`contomo-cli bench map --mute-tail-us 50`으로 다시 볼 수 있다).
         self.surface_mute.then(|| DirectMute {
             velocity: calibration.velocity(),
             zero_time: calibration.zero_time(),
-            tail: self.center.period() * 2.5,
+            tail: self.center.period() * 1.75,
             taper: self.center.period(),
         })
     }
@@ -204,6 +212,24 @@ pub enum Command {
     /// 시뮬레이터의 가상 시편을 바꾼다.
     SetScene(Box<SimScene>),
     SetNote(usize, String),
+    /// 새 격자 스캔을 시작한다(UI-08).
+    DefineMap(MapSpec),
+    /// 잴 칸을 고른다.
+    MapSelect {
+        col: u32,
+        row: u32,
+    },
+    /// 지금 칸을 잰다. 한 프레임을 받아 그 칸에 넣고 다음 칸으로 간다.
+    MapMeasure,
+    /// 칸을 지운다. 그 칸을 다시 잴 수 있다.
+    MapDelete {
+        col: u32,
+        row: u32,
+    },
+    /// 겹치는 칸을 합치는 방법
+    SetCompound(Compound),
+    /// 맵을 다시 합성하는 일을 그만둔다.
+    CancelRebuild,
 }
 
 /// 스캔 목록에 보여 줄 정보
@@ -306,6 +332,10 @@ pub enum Event {
         /// 쓰다 만 스캔의 수. 버렸다.
         incomplete: usize,
     },
+    /// 맵의 상태가 바뀌었다.
+    Map(Arc<MapView>),
+    /// 맵을 다시 합성하는 중이면 `(넣은 칸, 전체 칸)`, 끝났으면 `None`
+    MapProgress(Option<(usize, usize)>),
     Saved(PathBuf),
     Failed(String),
 }
@@ -402,6 +432,10 @@ enum DeviceCommand {
     SetRate(f64),
     Configure(AcquisitionParams),
     SetScene(Box<SimScene>),
+    /// 시뮬레이터의 탐촉자를 시편 위의 이 자리로 옮긴다.
+    Place(Option<ScanPlacement>),
+    /// 한 프레임만 잰다. 결과는 [`DeviceNote::Shot`]으로 온다.
+    Shot,
 }
 
 /// 장치 스레드가 처리 스레드에 보내는 것
@@ -421,6 +455,35 @@ struct DeviceLink {
 enum DeviceNote {
     Link(LinkState),
     Stats(LinkStats),
+    /// 한 프레임 측정의 결과
+    Shot(Arc<RawFrame>),
+    ShotFailed(String),
+}
+
+/// 한 프레임을 받는 데 기다리는 시간
+const SHOT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 한 프레임만 재서 돌려준다. 연결이 끊겨 있으면 다시 연결해 본다.
+fn take_shot(src: &mut Source, reconnect_wait: Duration) -> Result<RawFrame, DeviceError> {
+    if !src.is_live() {
+        return Err(DeviceError::Unsupported("한 프레임 측정"));
+    }
+    let mut started = src.device().start(AcqMode::Single);
+    if matches!(started, Err(DeviceError::Disconnected(_)))
+        && let Source::Tcp(tcp) = src
+    {
+        started = tcp
+            .recover(RECONNECT_ATTEMPTS, reconnect_wait)
+            .and_then(|_| tcp.start(AcqMode::Single));
+    }
+    started?;
+    let deadline = Instant::now() + SHOT_TIMEOUT;
+    loop {
+        match src.device().next_frame(Duration::from_millis(100)) {
+            Err(DeviceError::Timeout) if Instant::now() < deadline => {}
+            other => return other,
+        }
+    }
 }
 
 enum DeviceMessage {
@@ -506,6 +569,22 @@ fn device_thread(commands: &Receiver<DeviceCommand>, link: &DeviceLink) {
                 (DeviceCommand::Configure(params), Some(src)) => src.device().configure(&params),
                 (DeviceCommand::SetScene(scene), Some(Source::Sim(sim))) => {
                     *sim.scene_mut() = *scene;
+                    Ok(())
+                }
+                (DeviceCommand::Place(placement), Some(Source::Sim(sim))) => {
+                    sim.set_placement(placement);
+                    Ok(())
+                }
+                (DeviceCommand::Shot, src) => {
+                    playing = false;
+                    let note = match src.map(|src| take_shot(src, link.reconnect_wait)) {
+                        Some(Ok(frame)) => DeviceNote::Shot(Arc::new(frame)),
+                        Some(Err(e)) => DeviceNote::ShotFailed(e.to_string()),
+                        None => DeviceNote::ShotFailed(DeviceError::NotStarted.to_string()),
+                    };
+                    if link.notes.send(note).is_err() {
+                        return;
+                    }
                     Ok(())
                 }
                 _ => Ok(()),
@@ -611,6 +690,8 @@ struct Processing {
     wake: Arc<dyn Fn() + Send + Sync>,
     project: Option<Project>,
     live: Option<Live>,
+    /// 격자 스캔과 합성 볼륨
+    map: Option<mapping::MapSession>,
     params: ProcessingParams,
     acquisition: AcquisitionParams,
     selected: usize,
@@ -668,6 +749,7 @@ impl Processing {
             wake,
             project: None,
             live: None,
+            map: None,
             params: ProcessingParams::default(),
             acquisition: AcquisitionParams::default(),
             selected: 0,
@@ -696,6 +778,23 @@ impl Processing {
         notes: &Receiver<DeviceNote>,
     ) {
         while !self.closed {
+            // 맵을 다시 합성하는 중이면 칸 하나를 넣고, 그사이에 온 명령과 알림을 먼저 본다.
+            // 맵을 고치는 명령이 오면 처음부터 다시 하게 된다.
+            if self.rebuilding() {
+                self.rebuild_step();
+                let batch: Vec<Command> = commands.try_iter().collect();
+                for command in coalesce(batch) {
+                    self.handle(command);
+                }
+                let pending: Vec<DeviceNote> = notes.try_iter().collect();
+                for note in pending {
+                    self.on_note(note);
+                }
+                while let Ok(message) = frames.try_recv() {
+                    self.on_device(message);
+                }
+                continue;
+            }
             select! {
                 recv(commands) -> command => match command {
                     Ok(first) => {
@@ -714,19 +813,27 @@ impl Processing {
                     Err(_) => return,
                 },
                 recv(notes) -> note => match note {
-                    Ok(DeviceNote::Stats(stats)) => self.emit(Event::LinkStats(stats)),
-                    Ok(DeviceNote::Link(state)) => {
-                        let gave_up = matches!(state, LinkState::GaveUp(_));
-                        self.emit(Event::Link(state));
-                        if gave_up {
-                            // 장치 스레드는 이미 멈췄다
-                            self.playing = false;
-                            self.emit_playback(false);
-                        }
-                    }
+                    Ok(note) => self.on_note(note),
                     Err(_) => return,
                 },
             }
+        }
+    }
+
+    fn on_note(&mut self, note: DeviceNote) {
+        match note {
+            DeviceNote::Stats(stats) => self.emit(Event::LinkStats(stats)),
+            DeviceNote::Link(state) => {
+                let gave_up = matches!(state, LinkState::GaveUp(_));
+                self.emit(Event::Link(state));
+                if gave_up {
+                    // 장치 스레드는 이미 멈췄다
+                    self.playing = false;
+                    self.emit_playback(false);
+                }
+            }
+            DeviceNote::Shot(frame) => self.on_shot(frame),
+            DeviceNote::ShotFailed(reason) => self.shot_failed(reason),
         }
     }
 
@@ -777,14 +884,25 @@ impl Processing {
                 self.rate_hz = rate;
                 self.tell_device(DeviceCommand::SetRate(rate));
             }
-            Command::SetCalibration(calibration) => self.set_calibration(calibration),
+            Command::SetCalibration(calibration) => {
+                self.set_calibration(calibration);
+                // 연 프로젝트의 맵은 스캔이 가리키는 교정으로 합성한다
+                self.start_rebuild();
+            }
             Command::CalibrateTwoThickness(references) => self.calibrate(references),
             Command::SetProcessing(params) => {
                 self.params = params;
                 self.recompute();
                 self.show_selected();
                 self.reprocess_live();
+                self.start_rebuild();
             }
+            Command::DefineMap(spec) => self.define_map(spec),
+            Command::MapSelect { col, row } => self.map_select(col, row),
+            Command::MapMeasure => self.map_measure(),
+            Command::MapDelete { col, row } => self.map_delete(col, row),
+            Command::SetCompound(compound) => self.set_compound(compound),
+            Command::CancelRebuild => self.cancel_rebuild(),
             Command::SetAcquisition(params) => {
                 self.acquisition = params;
                 self.tell_device(DeviceCommand::Configure(params));
@@ -898,6 +1016,7 @@ impl Processing {
             .collect();
         self.project = Some(project);
         self.live = None;
+        self.map = None;
         self.selected = 0;
         self.playing = false;
         self.stop_recording();
@@ -911,6 +1030,7 @@ impl Processing {
         self.recompute();
         self.show_selected();
         self.emit_playback(false);
+        self.open_maps();
     }
 
     fn use_simulator(&mut self, probe: SimProbe) {
@@ -946,6 +1066,7 @@ impl Processing {
             record: CalibrationRecord::bare(Calibration::nominal()),
             warned: false,
         });
+        self.map = None;
         self.selected = 0;
         self.playing = false;
         self.stop_recording();
@@ -1011,7 +1132,8 @@ impl Processing {
     fn save(&mut self, path: &Path) {
         if self.live.is_some() {
             // 측정 중에 저장한 스캔은 저장 스레드가 작업 폴더에서 묶는다
-            return self.tell_store(StoreCommand::Pack(path.to_owned()));
+            self.tell_store(StoreCommand::Pack(path.to_owned()));
+            return self.redefine_map_for_store();
         }
         let Some(project) = &self.project else {
             return self.fail("저장할 프로젝트가 없다");
@@ -1401,6 +1523,7 @@ fn load(path: &Path) -> Result<Project, String> {
                 },
                 calibrations: Vec::new(),
                 scans,
+                maps: Vec::new(),
             })
         }
         _ => Err(format!(

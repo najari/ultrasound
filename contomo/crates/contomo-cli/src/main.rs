@@ -46,9 +46,24 @@ enum Command {
         /// 볼륨을 나눠 제출하는 조각 수
         #[arg(long, default_value_t = contomo_recon::DEFAULT_SLABS)]
         slabs: u32,
-        /// CPU 재구성 시간도 잰다
+        /// recon: CPU 재구성 시간도 잰다. map: GPU 대신 CPU로 재구성한다
         #[arg(long)]
         cpu: bool,
+        /// map: 격자의 열 수
+        #[arg(long, default_value_t = 20)]
+        cols: u32,
+        /// map: 격자의 행 수
+        #[arg(long, default_value_t = 10)]
+        rows: u32,
+        /// map: 칸 간격[mm]
+        #[arg(long, default_value_t = 100.0)]
+        step_mm: f64,
+        /// map: 복셀 크기[mm]
+        #[arg(long, default_value_t = 5.0)]
+        voxel_mm: f64,
+        /// map: 표면파를 억제하는 구간[µs]. 직접파가 닿은 뒤 이만큼을 지운다. 음수면 끈다
+        #[arg(long, default_value_t = 35.0, allow_negative_numbers = true)]
+        mute_tail_us: f64,
     },
     /// 공개 데이터를 가져와 프로젝트 파일로 저장한다.
     Import {
@@ -142,6 +157,8 @@ enum RegressTarget {
 enum BenchTarget {
     /// 행렬 32소자, 64만 복셀 재구성(AT-04)
     Recon,
+    /// 2 × 1 m 격자 스캔과 맵 볼륨 합성(AT-08)
+    Map,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -190,7 +207,25 @@ fn run(cli: Cli) -> Result<bool, String> {
             runs,
             slabs,
             cpu,
+            ..
         } => bench::recon(runs, slabs, cpu),
+        Command::Bench {
+            target: BenchTarget::Map,
+            cpu,
+            cols,
+            rows,
+            step_mm,
+            voxel_mm,
+            mute_tail_us,
+            ..
+        } => bench::map(
+            cols,
+            rows,
+            Meters::from_mm(step_mm),
+            Meters::from_mm(voxel_mm),
+            Seconds::from_micros(mute_tail_us),
+            cpu,
+        ),
         Command::Import {
             kind: ImportKind::Pk266,
             inputs,

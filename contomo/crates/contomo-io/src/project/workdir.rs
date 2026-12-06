@@ -12,12 +12,12 @@ use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use contomo_core::{CalibrationRecord, Project, ProjectInfo, Scan};
+use contomo_core::{CalibrationRecord, Project, ProjectInfo, Scan, ScanMap};
 
 use super::{
-    CalibrationDto, FORMAT_NAME, FORMAT_VERSION, InfoDto, Manifest, ProjectFileError,
-    calibration_from_dto, calibration_to_dto, from_json, invalid, io_error, parse_manifest,
-    scan_from_bytes, scan_to_dto, to_json,
+    CalibrationDto, FORMAT_NAME, FORMAT_VERSION, InfoDto, Manifest, MapDto, ProjectFileError,
+    calibration_from_dto, calibration_to_dto, from_json, invalid, io_error, map_from_dto,
+    map_to_dto, parse_manifest, scan_from_bytes, scan_to_dto, to_json,
 };
 use crate::npy;
 
@@ -66,6 +66,12 @@ fn scan_dir(root: &Path, number: usize) -> PathBuf {
     root.join("scans").join(format!("{number:04}"))
 }
 
+fn map_path(root: &Path, number: usize) -> PathBuf {
+    root.join("maps")
+        .join(format!("{number:04}"))
+        .join("map.json")
+}
+
 /// 쓰고 있는 작업 폴더
 #[derive(Debug)]
 pub struct WorkDir {
@@ -102,6 +108,7 @@ impl WorkDir {
             // 작업 폴더에서는 목록을 적지 않는다. 번호 순서대로 있는 것을 읽는다.
             calibrations: Vec::new(),
             scans: Vec::new(),
+            maps: Vec::new(),
         };
         write_durably(&root.join(MANIFEST), &to_json(&manifest, MANIFEST)?)?;
         sync_dir(root);
@@ -176,6 +183,19 @@ impl WorkDir {
         Ok(number - 1)
     }
 
+    /// 맵 하나의 정의와 칸을 쓴다. `index`번째(0부터) 맵을 덮어쓴다. 칸이 바뀔 때마다 부른다.
+    pub fn write_map(&mut self, index: usize, map: &ScanMap) -> Result<(), ProjectFileError> {
+        let entry = format!("maps/{:04}/map.json", index + 1);
+        if map.cells().iter().flatten().any(|&scan| scan >= self.scans) {
+            return Err(invalid(&entry, "칸이 아직 쓰지 않은 스캔을 가리킨다"));
+        }
+        let path = map_path(&self.root, index + 1);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(io_error(dir))?;
+        }
+        write_durably(&path, &to_json(&map_to_dto(map), &entry)?)
+    }
+
     /// 작업 폴더를 지운다. 프로젝트 파일로 저장한 뒤에 부른다.
     pub fn discard(self) -> Result<(), ProjectFileError> {
         std::fs::remove_dir_all(&self.root).map_err(io_error(&self.root))
@@ -215,12 +235,15 @@ pub fn recover_work(root: &Path) -> Result<Recovered, ProjectFileError> {
     }
 
     let mut scans = Vec::new();
+    // 작업 폴더의 스캔 번호(1부터)가 복구한 목록의 몇 번째인지. 버린 스캔은 `None`이다.
+    let mut kept: Vec<Option<usize>> = Vec::new();
     let mut incomplete = 0;
     for number in 1.. {
         let dir = scan_dir(root, number);
         if !dir.is_dir() {
             break;
         }
+        kept.push(None);
         let (meta, raw) = (dir.join("meta.json"), dir.join("raw.npy"));
         // meta.json이 없으면 쓰다 만 스캔이다
         if !(meta.is_file() && raw.is_file()) {
@@ -233,10 +256,34 @@ pub fn recover_work(root: &Path) -> Result<Recovered, ProjectFileError> {
                 if scan.calibration.is_some_and(|c| c >= calibrations.len()) {
                     scan.calibration = None;
                 }
+                kept[number - 1] = Some(scans.len());
                 scans.push(scan);
             }
             Err(_) => incomplete += 1,
         }
+    }
+
+    // 맵의 칸은 작업 폴더의 스캔 번호를 가리킨다. 복구한 목록의 번호로 바꾸고, 버린 스캔이나
+    // 자리를 모르는 스캔을 가리키던 칸은 비운다.
+    let mut maps = Vec::new();
+    loop {
+        let number = maps.len() + 1;
+        let path = map_path(root, number);
+        if !path.is_file() {
+            break;
+        }
+        let entry = format!("maps/{number:04}/map.json");
+        let dto: MapDto = from_json(&read(&path)?, &entry)?;
+        let map = map_from_dto(dto, &entry)?;
+        let cells = map
+            .cells()
+            .iter()
+            .map(|cell| {
+                cell.and_then(|scan| kept.get(scan).copied().flatten())
+                    .filter(|&scan| scans[scan].placement.is_some())
+            })
+            .collect();
+        maps.push(map.with_cells(cells).map_err(|e| invalid(&entry, e))?);
     }
 
     let project = Project {
@@ -248,6 +295,7 @@ pub fn recover_work(root: &Path) -> Result<Recovered, ProjectFileError> {
         },
         calibrations,
         scans,
+        maps,
     };
     project.validate().map_err(|e| invalid(MANIFEST, e))?;
     Ok(Recovered {
@@ -390,6 +438,57 @@ mod tests {
         let recovered = recover_work(&root).unwrap();
         assert_eq!(recovered.project.scans, scans);
         assert_eq!(recovered.incomplete, 1);
+    }
+
+    #[test]
+    fn ui_08_a_map_in_the_work_folder_comes_back_with_its_cells() {
+        use contomo_core::{Meters as M, ScanPlacement};
+        let dir = TempDir::new("map");
+        let root = dir.path().join("work");
+        let mut work = WorkDir::create(&root, &info()).unwrap();
+        let mut map =
+            ScanMap::new("북면", (M::ZERO, M::ZERO), (M::new(0.1), M::new(0.1)), 3, 1).unwrap();
+        // 아직 쓰지 않은 스캔을 가리킬 수 없다
+        map.set_cell(0, 0, Some(0)).unwrap();
+        assert!(work.write_map(0, &map).is_err());
+
+        for col in 0..3u32 {
+            let mut s = scan(col as i16 + 1, None);
+            s.placement = Some(ScanPlacement {
+                x: M::new(0.1 * f64::from(col)),
+                y: M::ZERO,
+                rotation_deg: 0.0,
+            });
+            let index = work.append_scan(&s).unwrap();
+            map.set_cell(col, 0, Some(index)).unwrap();
+            // 칸을 잴 때마다 맵을 다시 쓴다
+            work.write_map(0, &map).unwrap();
+        }
+        // 가운데 칸을 지우고 다시 쟀다. 앞의 스캔은 남고 칸은 새 스캔을 가리킨다.
+        let mut again = scan(9, None);
+        again.placement = Some(ScanPlacement {
+            x: M::new(0.1),
+            y: M::ZERO,
+            rotation_deg: 0.0,
+        });
+        let index = work.append_scan(&again).unwrap();
+        map.set_cell(1, 0, Some(index)).unwrap();
+        work.write_map(0, &map).unwrap();
+        drop(work);
+
+        let recovered = recover_work(&root).unwrap();
+        assert_eq!(recovered.project.scans.len(), 4);
+        assert_eq!(recovered.project.maps, vec![map.clone()]);
+        assert_eq!(recovered.project.maps[0].cell(1, 0), Some(3));
+
+        // 둘째 스캔의 파일이 깨졌으면 그 스캔을 버리고, 뒤 스캔을 가리키는 칸은 번호를 맞춘다
+        std::fs::write(root.join("scans").join("0002").join("raw.npy"), [0u8; 4]).unwrap();
+        let recovered = recover_work(&root).unwrap();
+        assert_eq!(recovered.incomplete, 1);
+        assert_eq!(recovered.project.scans.len(), 3);
+        let cells = recovered.project.maps[0].cells();
+        assert_eq!(cells, [Some(0), Some(2), Some(1)]);
+        assert_eq!(recovered.project.scans[2].frame, again.frame);
     }
 
     #[test]

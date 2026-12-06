@@ -18,6 +18,9 @@ use crate::state::{Action, AppState, Density, DeviceKind, FontSource, LengthUnit
 use crate::storage::DiskState;
 
 /// 조정 패널의 폭[px]
+mod map;
+mod view3d;
+
 const ADJUST_WIDTH: f32 = 360.0;
 
 /// 화면 밀도를 egui 스타일에 반영한다. 이미 맞으면 아무것도 하지 않는다.
@@ -58,12 +61,10 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState) {
     let lang = state.settings.lang;
 
     egui::Panel::top("tabs").show(ui, |ui| tabs(ui, state, lang));
-    egui::Panel::top("readout").show(ui, |ui| {
-        if state.tab == Tab::Live {
-            live_readout(ui, state, lang);
-        } else {
-            readout(ui, state, lang);
-        }
+    egui::Panel::top("readout").show(ui, |ui| match state.tab {
+        Tab::Live => live_readout(ui, state, lang),
+        Tab::Map => map::readout(ui, state, lang),
+        _ => readout(ui, state, lang),
     });
     egui::Panel::bottom("status").show(ui, |ui| status(ui, state, lang));
 
@@ -93,14 +94,13 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState) {
                     .show(ui, |ui| settings(ui, state, lang));
             });
         }
-        Tab::Map | Tab::Analysis => {
-            let key = if state.tab == Tab::Map {
-                Key::LaterMap
-            } else {
-                Key::LaterAnalysis
-            };
+        Tab::Map => {
+            side(ui, state, map::adjust);
+            egui::CentralPanel::default().show(ui, |ui| map::views(ui, state, lang));
+        }
+        Tab::Analysis => {
             egui::CentralPanel::default().show(ui, |ui| {
-                ui.centered_and_justified(|ui| ui.label(tr(lang, key)));
+                ui.centered_and_justified(|ui| ui.label(tr(lang, Key::LaterAnalysis)));
             });
         }
     }
@@ -352,6 +352,38 @@ fn status(ui: &mut egui::Ui, state: &AppState, lang: Lang) {
     });
 }
 
+/// 길게 누르면 되풀이하기 시작할 때까지의 시간[s]과 되풀이하는 간격[s]
+const HOLD_DELAY: f64 = 0.5;
+const HOLD_INTERVAL: f64 = 0.1;
+
+/// 단추를 눌렀거나, 길게 눌러 되풀이할 때가 됐으면 `true`다(설계 문서 7.3절). 터치로 값을
+/// 크게 바꿀 때 여러 번 누르지 않아도 된다.
+fn pressed_or_held(ui: &egui::Ui, button: &egui::Response) -> bool {
+    if button.clicked() {
+        return true;
+    }
+    if !button.is_pointer_button_down_on() {
+        return false;
+    }
+    let (now, since) = ui.input(|i| (i.time, i.pointer.press_start_time()));
+    let Some(held) = since.map(|start| now - start) else {
+        return false;
+    };
+    // 누르고 있는 동안에는 입력이 없어도 화면을 다시 그려야 시간이 간다
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_secs_f64(HOLD_INTERVAL / 2.0));
+    if held < HOLD_DELAY {
+        return false;
+    }
+    // 이 단추가 마지막으로 되풀이한 시각
+    let last: Option<f64> = ui.data(|data| data.get_temp(button.id));
+    if last.is_some_and(|last| now - last < HOLD_INTERVAL && last >= now - held) {
+        return false;
+    }
+    ui.data_mut(|data| data.insert_temp(button.id, now));
+    true
+}
+
 /// 이름, 값, 감소·증가 단추로 이루어진 한 줄(설계 문서 7.3절). 값이 바뀌었으면 `true`.
 fn stepper(
     ui: &mut egui::Ui,
@@ -367,7 +399,10 @@ fn stepper(
         // 값 칸의 접근성 이름은 이 줄의 이름이다. 화면 시험도 이 이름으로 찾는다.
         let name = ui.label(label).id;
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("+").clicked() {
+            // 누른 채로 있어도 egui가 누름을 놓지 않게 끌기도 받는다
+            let held = egui::Sense::click_and_drag();
+            let plus = ui.add(egui::Button::new("+").sense(held));
+            if pressed_or_held(ui, &plus) {
                 *value += step;
             }
             ui.add(
@@ -378,7 +413,8 @@ fn stepper(
                     .suffix(suffix),
             )
             .labelled_by(name);
-            if ui.button("−").clicked() {
+            let minus = ui.add(egui::Button::new("−").sense(held));
+            if pressed_or_held(ui, &minus) {
                 *value -= step;
             }
         });
@@ -824,7 +860,12 @@ fn live_adjust(ui: &mut egui::Ui, state: &mut AppState, lang: Lang) {
         state.commit_processing();
     }
 
-    // --- 표시만 바꾸는 항목 ---
+    view3d::rows(ui, state, lang);
+    display_rows(ui, state, lang);
+}
+
+/// 표시만 바꾸는 항목. 실시간 화면과 맵 화면이 같이 쓴다.
+fn display_rows(ui: &mut egui::Ui, state: &mut AppState, lang: Lang) {
     section(ui, tr(lang, Key::SecDisplay));
     let mut d = state.display;
     let (mut gain, mut range) = (f64::from(d.digital_gain_db), f64::from(d.range_db));
@@ -913,11 +954,11 @@ fn plane_view(
             .width(size.x)
             .height(size.y - ui.spacing().interact_size.y)
             .data_aspect(1.0)
+            // 끌면 커서가 움직인다. 두 손가락을 벌리거나 Ctrl과 휠로 확대하고, 두 번 누르면
+            // 처음 범위로 돌아간다(UI-10).
             .allow_drag(false)
-            .allow_zoom(false)
             .allow_scroll(false)
             .allow_boxed_zoom(false)
-            .allow_double_click_reset(false)
             .show_x(false)
             .show_y(false)
             .x_axis_label(labels.0)
@@ -992,7 +1033,7 @@ fn live_views(ui: &mut egui::Ui, state: &mut AppState, lang: Lang) {
 
     let total = ui.available_size();
     let gap = ui.spacing().item_spacing.x;
-    let widths = [0.40, 0.24, 0.36].map(|share| (total.x - 2.0 * gap) * share);
+    let widths = [0.36, 0.22, 0.42].map(|share| (total.x - 2.0 * gap) * share);
     let mut picked: [Option<(f64, f64)>; 3] = [None; 3];
     ui.horizontal(|ui| {
         picked[0] = plane_view(
@@ -1015,16 +1056,22 @@ fn live_views(ui: &mut egui::Ui, state: &mut AppState, lang: Lang) {
             true,
             egui::vec2(widths[1], total.y),
         );
-        picked[1] = plane_view(
-            ui,
-            tr(lang, Key::ViewC),
-            (axis_x, axis_y),
-            tex_c,
-            [x, y],
-            (cx, cy),
-            false,
-            egui::vec2(widths[2], total.y),
-        );
+        // 오른쪽 칸은 위에 C-스캔, 아래에 3D 뷰를 둔다
+        ui.vertical(|ui| {
+            let room = total.y - ui.spacing().item_spacing.y;
+            let upper = egui::vec2(widths[2], room * 0.40);
+            picked[1] = plane_view(
+                ui,
+                tr(lang, Key::ViewC),
+                (axis_x, axis_y),
+                tex_c,
+                [x, y],
+                (cx, cy),
+                false,
+                upper,
+            );
+            view3d::show(ui, state, lang, egui::vec2(widths[2], room - upper.y));
+        });
     });
 
     // 한 뷰에서 고른 두 좌표로 커서를 옮긴다. 나머지 한 좌표는 그대로 둔다.

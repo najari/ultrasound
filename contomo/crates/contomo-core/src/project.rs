@@ -5,6 +5,7 @@
 use crate::calibration::Calibration;
 use crate::frame::RawFrame;
 use crate::geometry::ProbeGeometry;
+use crate::map::ScanMap;
 use crate::units::Meters;
 
 /// 프로젝트의 설명 정보
@@ -71,6 +72,10 @@ pub enum ProjectError {
         frame: u32,
         geometry: usize,
     },
+    #[error("맵 {map}의 칸이 없는 스캔 {scan}을 가리킨다")]
+    DanglingCell { map: usize, scan: usize },
+    #[error("맵 {map}의 칸이 가리키는 스캔 {scan}에 탐촉자를 댄 자리가 없다")]
+    CellWithoutPlacement { map: usize, scan: usize },
 }
 
 /// 프로젝트
@@ -79,6 +84,8 @@ pub struct Project {
     pub info: ProjectInfo,
     pub calibrations: Vec<CalibrationRecord>,
     pub scans: Vec<Scan>,
+    /// 격자 스캔. 칸이 [`Project::scans`]의 스캔을 가리킨다.
+    pub maps: Vec<ScanMap>,
 }
 
 impl Project {
@@ -100,6 +107,18 @@ impl Project {
                     frame: scan.frame.n_pairs(),
                     geometry,
                 });
+            }
+        }
+        for (map, grid) in self.maps.iter().enumerate() {
+            for scan in grid.cells().iter().flatten().copied() {
+                match self.scans.get(scan) {
+                    None => return Err(ProjectError::DanglingCell { map, scan }),
+                    // 자리를 모르는 스캔은 합성 볼륨에 넣을 수 없다
+                    Some(found) if found.placement.is_none() => {
+                        return Err(ProjectError::CellWithoutPlacement { map, scan });
+                    }
+                    Some(_) => {}
+                }
             }
         }
         Ok(())

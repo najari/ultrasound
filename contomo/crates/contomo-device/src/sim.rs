@@ -14,7 +14,8 @@ use std::f64::consts::{PI, TAU};
 use std::time::{Duration, Instant};
 
 use contomo_core::{
-    Hertz, Meters, MetersPerSecond, Position, ProbeGeometry, RawFrame, Seconds, WaveMode,
+    Hertz, Meters, MetersPerSecond, Position, ProbeGeometry, RawFrame, ScanPlacement, Seconds,
+    WaveMode,
 };
 
 use crate::{
@@ -165,6 +166,8 @@ pub struct SimDevice {
     seq: u64,
     last_sent: Option<Instant>,
     rng: Rng,
+    /// 시편 위에서 탐촉자를 댄 자리. 반사체의 좌표는 시편 기준이다.
+    placement: Option<ScanPlacement>,
 }
 
 fn xyz(p: Position) -> [f64; 3] {
@@ -193,7 +196,31 @@ impl SimDevice {
             seq: 0,
             last_sent: None,
             rng: Rng(0x9E37_79B9_7F4A_7C15),
+            placement: None,
         }
+    }
+
+    /// 탐촉자를 시편 위의 다른 자리로 옮긴다. 격자 스캔을 흉내 낼 때 쓴다. `None`이면 시편의
+    /// 원점에 돌리지 않고 댄 것이다.
+    pub fn set_placement(&mut self, placement: Option<ScanPlacement>) {
+        self.placement = placement;
+    }
+
+    pub fn placement(&self) -> Option<ScanPlacement> {
+        self.placement
+    }
+
+    /// 소자의 탐촉자 기준 좌표를 시편 기준 좌표로 바꾼다.
+    fn in_specimen(&self, local: [f64; 3]) -> [f64; 3] {
+        let Some(at) = self.placement else {
+            return local;
+        };
+        let (sin, cos) = f64::from(at.rotation_deg).to_radians().sin_cos();
+        [
+            at.x.value() + local[0] * cos - local[1] * sin,
+            at.y.value() + local[0] * sin + local[1] * cos,
+            local[2],
+        ]
     }
 
     /// 장치가 받는 수집 조건의 범위를 좁힌다. 화면이 범위를 따르는지 시험할 때 쓴다.
@@ -315,8 +342,8 @@ impl SimDevice {
         let mut samples = Vec::with_capacity(pairs.len() * n);
         let mut trace = vec![0.0f64; n];
         for pair in &pairs {
-            let tx = xyz(geometry.elements()[usize::from(pair.tx)].position);
-            let rx = xyz(geometry.elements()[usize::from(pair.rx)].position);
+            let tx = self.in_specimen(xyz(geometry.elements()[usize::from(pair.tx)].position));
+            let rx = self.in_specimen(xyz(geometry.elements()[usize::from(pair.rx)].position));
             trace.fill(0.0);
             for (arrival, amplitude) in self.echoes(tx, rx) {
                 let center = (arrival * fs).round() as i64;
@@ -478,6 +505,53 @@ mod tests {
         let near = 2.0 * (15.0f64.powi(2) + 180.0f64.powi(2)).sqrt();
         let found = peak_us(&device.synthesize().unwrap(), 0, 100.0);
         assert!((found - (16.0 + near / 2.7)).abs() <= 1.5, "{found}");
+    }
+
+    #[test]
+    fn dev_01_moving_the_probe_over_the_specimen_changes_what_it_sees() {
+        // 시편 좌표 (500, 200) mm 아래 200 mm에 점 반사체가 있다
+        let scene = quiet_scene(vec![Reflector::Point {
+            position: Position {
+                x: Meters::new(0.500),
+                y: Meters::new(0.200),
+                z: Meters::new(0.200),
+            },
+            strength: 1.0,
+        }]);
+        let mut device = SimDevice::new(SimProbe::SinglePair, scene);
+        let at = |x_mm: f64, y_mm: f64, rotation_deg: f32| ScanPlacement {
+            x: Meters::from_mm(x_mm),
+            y: Meters::from_mm(y_mm),
+            rotation_deg,
+        };
+        // 경로[mm]에서 도달 시각[µs]
+        let expected = |a: f64, b: f64| 16.0 + (a + b) / 2.7;
+        let hyp = |dx: f64, dy: f64| (dx * dx + dy * dy + 200.0f64 * 200.0).sqrt();
+
+        // 바로 위에 대면 원점에 둔 반사체를 원점에서 보는 것과 같다
+        device.set_placement(Some(at(500.0, 200.0, 0.0)));
+        assert_eq!(device.placement(), Some(at(500.0, 200.0, 0.0)));
+        let found = peak_us(&device.synthesize().unwrap(), 0, 100.0);
+        assert!(
+            (found - expected(hyp(15.0, 0.0), hyp(15.0, 0.0))).abs() <= 1.0,
+            "{found}"
+        );
+
+        // X로 100 mm 옮기면 소자가 115 mm, 85 mm 떨어진다
+        device.set_placement(Some(at(600.0, 200.0, 0.0)));
+        let found = peak_us(&device.synthesize().unwrap(), 0, 100.0);
+        assert!(
+            (found - expected(hyp(115.0, 0.0), hyp(85.0, 0.0))).abs() <= 1.0,
+            "{found}"
+        );
+
+        // 그 자리에서 90도 돌리면 두 소자가 Y로 ±15 mm에 놓인다
+        device.set_placement(Some(at(600.0, 200.0, 90.0)));
+        let found = peak_us(&device.synthesize().unwrap(), 0, 100.0);
+        assert!(
+            (found - expected(hyp(100.0, 15.0), hyp(100.0, 15.0))).abs() <= 1.0,
+            "{found}"
+        );
     }
 
     #[test]

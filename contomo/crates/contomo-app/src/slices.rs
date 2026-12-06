@@ -3,7 +3,8 @@
 //! 볼륨 값을 최댓값에 대한 dB로 바꾸고, 디지털 이득과 표시 범위를 적용해 색을 입힌다.
 //! 화면과 무관한 순수한 계산이어서 시험하기 쉽다.
 
-use contomo_core::Volume;
+use contomo_core::{Meters, Volume};
+use contomo_dsp::{Reading, ThicknessMap};
 use serde::{Deserialize, Serialize};
 
 /// 색상표(설계 문서 7.2절: 네 가지)
@@ -194,11 +195,126 @@ pub fn slice(volume: &Volume, plane: Plane, index: u32, display: &DisplayParams)
     }
 }
 
+/// 두께 지도 그림과 거기에 쓴 두께의 범위
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThicknessImage {
+    /// 가로가 X, 세로가 Y다. 첫 줄이 Y가 가장 작은 줄이다.
+    pub image: SliceImage,
+    /// 색을 입힌 두께의 가장 작은 값과 큰 값. 읽힌 열이 없으면 `None`이다.
+    pub range: Option<(Meters, Meters)>,
+}
+
+/// 빗금의 주기[화소]
+const HATCH: usize = 4;
+
+/// 두께 지도를 그림으로 만든다(설계 문서 9.2절).
+///
+/// 두께가 읽힌 열은 얇은 곳에서 두꺼운 곳으로 가며 남색에서 노랑으로 칠한다. 신뢰도가 낮아
+/// 판독 불가인 열은 색을 칠하지 않고 빗금으로 둔다. 아무 칸도 덮지 않은 열은 비워 둔다.
+/// `coverage`는 열을 덮은 칸의 수이고 순서는 `[y][x]`다.
+pub fn thickness_image(map: &ThicknessMap, coverage: &[u8]) -> ThicknessImage {
+    let (width, height) = (map.nx() as usize, map.ny() as usize);
+    let covered = |index: usize| coverage.get(index).is_none_or(|&count| count > 0);
+    let readable = map
+        .columns()
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| covered(*index))
+        .filter_map(|(_, column)| column.reading.thickness().map(Meters::value));
+    let range = readable.fold(None, |range: Option<(f64, f64)>, d| match range {
+        None => Some((d, d)),
+        Some((lo, hi)) => Some((lo.min(d), hi.max(d))),
+    });
+    let mut rgba = Vec::with_capacity(width * height * 4);
+    for (index, column) in map.columns().iter().enumerate() {
+        let (x, y) = (index % width.max(1), index / width.max(1));
+        let pixel = if !covered(index) {
+            [0, 0, 0, 0]
+        } else {
+            match (column.reading, range) {
+                (Reading::Thickness(d), Some((lo, hi))) => {
+                    let level = if hi > lo {
+                        ((d.value() - lo) / (hi - lo)) as f32
+                    } else {
+                        0.5
+                    };
+                    let [r, g, b] = Colormap::Viridis.color(level);
+                    [r, g, b, 255]
+                }
+                _ if (x + y) % HATCH < HATCH / 2 => [150, 150, 150, 255],
+                _ => [45, 45, 45, 255],
+            }
+        };
+        rgba.extend_from_slice(&pixel);
+    }
+    ThicknessImage {
+        image: SliceImage {
+            width,
+            height,
+            rgba,
+        },
+        range: range.map(|(lo, hi)| (Meters::new(lo), Meters::new(hi))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use contomo_core::{Meters, Position, VolumeGrid};
+    use contomo_dsp::{VolumeThicknessParams, thickness_map};
 
     use super::*;
+
+    #[test]
+    fn ui_08_thickness_map_colours_readable_columns_and_hatches_the_rest() {
+        // 4 × 3열, 깊이 60복셀(5 mm). 왼쪽 두 열은 200 mm, 그다음 열은 250 mm에 저면이 있고
+        // 맨 오른쪽 열에는 아무것도 없다.
+        let grid = VolumeGrid::new(4, 3, 60, Meters::from_mm(5.0), Position::default()).unwrap();
+        let mut data = vec![0.001f32; grid.voxel_count()];
+        for iy in 0..3 {
+            for (ix, depth) in [(0u32, 40u32), (1, 40), (2, 50)] {
+                data[grid.index(ix, iy, depth)] = 1.0;
+            }
+        }
+        let volume = Volume::new(grid, data).unwrap();
+        let params = VolumeThicknessParams {
+            neighbors: 0,
+            ..VolumeThicknessParams::default()
+        };
+        let map = thickness_map(&volume, &params);
+        // 마지막 줄(Y가 가장 큰 줄)은 아무 칸도 덮지 않았다
+        let mut coverage = vec![1u8; 12];
+        coverage[8..].fill(0);
+        let made = thickness_image(&map, &coverage);
+        assert_eq!((made.image.width, made.image.height), (4, 3));
+        let (lo, hi) = made.range.unwrap();
+        assert!((lo.as_mm() - 200.0).abs() <= 5.0 && (hi.as_mm() - 250.0).abs() <= 5.0);
+
+        let at = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 4 + x) * 4;
+            [
+                made.image.rgba[i],
+                made.image.rgba[i + 1],
+                made.image.rgba[i + 2],
+                made.image.rgba[i + 3],
+            ]
+        };
+        // 얇은 곳은 색상표의 아래 끝, 두꺼운 곳은 위 끝
+        let [r, g, b] = Colormap::Viridis.color(0.0);
+        assert_eq!(at(0, 0), [r, g, b, 255]);
+        assert_eq!(at(1, 1), [r, g, b, 255]);
+        let [r, g, b] = Colormap::Viridis.color(1.0);
+        assert_eq!(at(2, 0), [r, g, b, 255]);
+        // 판독 불가인 열은 회색 빗금이다. 색이 없다.
+        for y in 0..2 {
+            let p = at(3, y);
+            assert!(p[0] == p[1] && p[1] == p[2] && p[3] == 255, "{p:?}");
+        }
+        assert_ne!(at(3, 0), at(3, 1));
+        // 덮지 않은 줄은 비어 있다
+        for x in 0..4 {
+            assert_eq!(at(x, 2), [0, 0, 0, 0]);
+        }
+    }
 
     fn volume() -> Volume {
         let grid = VolumeGrid::new(4, 3, 5, Meters::from_mm(5.0), Position::default()).unwrap();

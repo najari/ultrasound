@@ -13,12 +13,14 @@ use contomo_device::{AcquisitionLimits, AcquisitionParams, LinkStats, SimProbe};
 use contomo_dsp::{Echo, Reading, ScanReading, min_measurable_thickness, peak_between};
 use serde::{Deserialize, Serialize};
 
-use crate::engine::LinkState;
 use crate::engine::{
     Backend, Command, DEFAULT_RATE_HZ, Event, ProcessingParams, ScanSummary, TraceView, VolumeView,
 };
+use crate::engine::{LinkState, MapSpec, MapView};
 use crate::i18n::{Key, Lang};
-use crate::slices::{DisplayParams, Plane, SliceImage, amplitude_db, slice};
+use crate::slices::{
+    DisplayParams, Plane, SliceImage, ThicknessImage, amplitude_db, slice, thickness_image,
+};
 use crate::storage::DiskState;
 
 /// 화면
@@ -182,6 +184,78 @@ pub struct LiveView {
     last_volume_at: Option<std::time::Instant>,
 }
 
+/// 격자의 칸(열, 행)
+pub type CellAt = (u32, u32);
+
+/// 맵 화면의 상태(UI-08)
+#[derive(Default)]
+pub struct MapPanel {
+    /// 편집 중인 격자 정의
+    pub spec: MapSpec,
+    /// 엔진이 알려 준 맵의 상태
+    pub view: Option<Arc<MapView>>,
+    /// 다시 합성하는 중이면 `(넣은 칸, 전체 칸)`
+    pub progress: Option<(usize, usize)>,
+    /// 두께 지도 그림
+    pub thickness: Option<ThicknessImage>,
+    /// 지금 칸을 지나는 X–Z 단면 그림
+    pub section: Option<SliceImage>,
+    /// 그림을 다시 만들 때마다 오른다.
+    pub version: u64,
+    /// 화면이 올려 둔 텍스처(두께 지도, 단면)와 그때의 `version`
+    pub textures: [Option<(u64, eframe::egui::TextureHandle)>; 2],
+}
+
+impl MapPanel {
+    /// 지금 칸의 가운데 좌표
+    pub fn current_center(&self) -> Option<(Meters, Meters)> {
+        let view = self.view.as_ref()?;
+        let at = view.map.placement(view.current.0, view.current.1).ok()?;
+        Some((at.x, at.y))
+    }
+
+    /// 좌표가 들어 있는 칸. 격자 밖이면 `None`이다.
+    pub fn cell_at(&self, x: Meters, y: Meters) -> Option<(u32, u32)> {
+        let map = &self.view.as_ref()?.map;
+        let (origin, step) = (map.origin(), map.step());
+        let col = ((x - origin.0) / step.0 + 0.5).floor();
+        let row = ((y - origin.1) / step.1 + 0.5).floor();
+        let inside =
+            col >= 0.0 && row >= 0.0 && col < f64::from(map.cols()) && row < f64::from(map.rows());
+        inside.then_some((col as u32, row as u32))
+    }
+
+    /// 재는 순서에서 지금 칸의 앞 칸과 뒤 칸
+    pub fn neighbors_in_path(&self) -> (Option<CellAt>, Option<CellAt>) {
+        let Some(view) = &self.view else {
+            return (None, None);
+        };
+        let mut previous = None;
+        let mut at = Some((0, 0));
+        while let Some(cell) = at {
+            if cell == view.current {
+                return (previous, view.map.next_in_path(cell.0, cell.1));
+            }
+            previous = Some(cell);
+            at = view.map.next_in_path(cell.0, cell.1);
+        }
+        (None, None)
+    }
+
+    /// 지금 칸 가운데의 두께 판독
+    pub fn current_reading(&self) -> Option<Reading> {
+        let view = self.view.as_ref()?;
+        let (x, y) = self.current_center()?;
+        let grid = view.volume.as_ref()?.grid();
+        let [ix, iy, _] = grid.nearest(Position {
+            x,
+            y,
+            z: Meters::ZERO,
+        });
+        view.thickness.as_ref()?.at(ix, iy).map(|c| c.reading)
+    }
+}
+
 /// 글꼴을 어디서 얻었는지
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FontSource {
@@ -215,6 +289,7 @@ pub struct AppState {
     pub limits: AcquisitionLimits,
     pub display: DisplayParams,
     pub live: LiveView,
+    pub map: MapPanel,
     pub backend: Option<Backend>,
     /// 자동 교정이 값을 내지 못한 이유. 앞의 교정값을 그대로 쓰고 있다.
     pub calibration_warning: Option<String>,
@@ -278,6 +353,7 @@ impl AppState {
             limits: AcquisitionLimits::default(),
             display: DisplayParams::default(),
             live: LiveView::default(),
+            map: MapPanel::default(),
             backend: None,
             calibration_warning: None,
             calibration_record: None,
@@ -323,6 +399,7 @@ impl AppState {
                 self.source = Some(source);
                 self.device = DeviceKind::Replay;
                 self.device_model.clear();
+                self.close_map();
                 self.link = None;
                 self.link_stats = LinkStats::default();
                 self.live = LiveView::default();
@@ -379,6 +456,11 @@ impl AppState {
             Event::Recording(on) => self.recording = on,
             Event::Disk(state) => self.disk = state,
             Event::Recovered { path, scans, .. } => self.recovered = Some((path, scans)),
+            Event::Map(view) => {
+                self.map.view = Some(view);
+                self.refresh_map();
+            }
+            Event::MapProgress(progress) => self.map.progress = progress,
             Event::Volume(view) => self.accept_volume(view),
             Event::CalibrationWarning(warning) => self.calibration_warning = warning,
             Event::Backend(backend) => self.backend = Some(backend),
@@ -414,10 +496,52 @@ impl AppState {
         }
     }
 
+    /// 맵을 닫는다. 장치를 바꾸거나 다른 파일을 열 때 부른다. 편집 중인 격자 정의는 둔다.
+    fn close_map(&mut self) {
+        self.map = MapPanel {
+            spec: self.map.spec,
+            ..MapPanel::default()
+        };
+    }
+
+    /// 맵 화면의 그림(두께 지도, 지금 칸의 단면)을 다시 만든다.
+    pub fn refresh_map(&mut self) {
+        let Some(view) = self.map.view.clone() else {
+            return;
+        };
+        self.map.thickness = view
+            .thickness
+            .as_ref()
+            .map(|map| thickness_image(map, &view.coverage));
+        self.map.section = match (&view.volume, self.map.current_center()) {
+            (Some(volume), Some((x, y))) => {
+                let iy = volume.grid().nearest(Position {
+                    x,
+                    y,
+                    z: Meters::ZERO,
+                })[1];
+                Some(slice(volume, Plane::Xz, iy, &self.display))
+            }
+            _ => None,
+        };
+        self.map.version += 1;
+    }
+
+    /// 격자 정의를 쓸 수 있는 범위로 자른다.
+    pub fn commit_map_spec(&mut self) {
+        let spec = &mut self.map.spec;
+        spec.cols = spec.cols.clamp(1, contomo_core::MAX_CELLS_PER_SIDE);
+        spec.rows = spec.rows.clamp(1, contomo_core::MAX_CELLS_PER_SIDE);
+        let clamp = |step: Meters| Meters::new(step.value().clamp(0.010, 1.000));
+        spec.step_x = clamp(spec.step_x);
+        spec.step_y = clamp(spec.step_y);
+    }
+
     /// 실시간 측정을 새 장치로 시작할 때 앞의 데이터와 표시를 비운다.
     fn start_live(&mut self, device: DeviceKind, model: String, n_pairs: u32) {
         self.device = device;
         self.device_model = model;
+        self.close_map();
         self.source = None;
         self.scans.clear();
         self.readings.clear();
@@ -652,6 +776,7 @@ impl AppState {
         self.display.digital_gain_db = self.display.digital_gain_db.clamp(-10.0, 60.0);
         self.display.range_db = self.display.range_db.clamp(10.0, 60.0);
         self.refresh_slices();
+        self.refresh_map();
     }
 
     /// 실시간으로 받는 장치인가. 저장한 데이터에서는 수집 조건을 바꿀 수 없다.

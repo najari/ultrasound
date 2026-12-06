@@ -124,6 +124,42 @@ impl ProbeGeometry {
         }
     }
 
+    /// X축 위에 같은 간격으로 놓인 선형 어레이. 서로 다른 두 소자의 조합을 쓴다.
+    pub fn linear(
+        count: u16,
+        pitch: Meters,
+        wave: WaveMode,
+        nominal_freq: Hertz,
+    ) -> Result<Self, GeometryError> {
+        Self::matrix(count, 1, pitch, pitch, wave, nominal_freq)
+    }
+
+    /// 가로 `cols`, 세로 `rows`의 행렬 어레이. 가운데가 원점이고, 소자 번호는 Y가 작은
+    /// 줄부터 X가 작은 순서다. 서로 다른 두 소자의 조합을 쓴다.
+    pub fn matrix(
+        cols: u16,
+        rows: u16,
+        pitch_x: Meters,
+        pitch_y: Meters,
+        wave: WaveMode,
+        nominal_freq: Hertz,
+    ) -> Result<Self, GeometryError> {
+        let centered =
+            |i: u16, n: u16, pitch: Meters| pitch * (f64::from(i) - 0.5 * (f64::from(n) - 1.0));
+        let elements = (0..rows)
+            .flat_map(|row| {
+                (0..cols).map(move |col| Element {
+                    position: Position {
+                        x: centered(col, cols, pitch_x),
+                        y: centered(row, rows, pitch_y),
+                        z: Meters::ZERO,
+                    },
+                })
+            })
+            .collect();
+        Self::new(elements, PairSet::UpperTriangle, wave, nominal_freq)
+    }
+
     pub fn elements(&self) -> &[Element] {
         &self.elements
     }
@@ -214,6 +250,28 @@ mod tests {
             ProbeGeometry::new(line(32), PairSet::FullMatrix, WaveMode::Shear, freq).unwrap();
         assert_eq!(full.pair_list().len(), full.pair_count());
         assert_eq!(full.pair_count(), 1024);
+    }
+
+    #[test]
+    fn dev_01_matrix_array_is_centered_and_numbered_row_by_row() {
+        let pitch = Meters::from_mm(30.0);
+        let g = ProbeGeometry::matrix(8, 4, pitch, pitch, WaveMode::Shear, Hertz::from_khz(50.0))
+            .unwrap();
+        assert_eq!(g.elements().len(), 32);
+        assert_eq!(g.pair_count(), 496);
+        let first = g.elements()[0].position;
+        let last = g.elements()[31].position;
+        assert!((first.x.as_mm() + 105.0).abs() < 1e-9 && (first.y.as_mm() + 45.0).abs() < 1e-9);
+        assert!((last.x.as_mm() - 105.0).abs() < 1e-9 && (last.y.as_mm() - 45.0).abs() < 1e-9);
+        // 1번 소자는 0번의 X 방향 이웃이다
+        let half = g.half_spacing(Pair { tx: 0, rx: 1 }).unwrap();
+        assert!((half.as_mm() - 15.0).abs() < 1e-9);
+
+        let line =
+            ProbeGeometry::linear(12, pitch, WaveMode::Shear, Hertz::from_khz(50.0)).unwrap();
+        assert_eq!(line.pair_count(), 66);
+        assert!(line.elements().iter().all(|e| e.position.y == Meters::ZERO));
+        assert!((line.elements()[0].position.x.as_mm() + 165.0).abs() < 1e-9);
     }
 
     #[test]

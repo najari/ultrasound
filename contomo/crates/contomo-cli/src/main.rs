@@ -1,8 +1,9 @@
-//! ConTomo 명령줄 도구(CLI-01). 화면 없이 가져오기, 두께 산출, 회귀 시험을 한다.
+//! ConTomo 명령줄 도구(CLI-01). 화면 없이 가져오기, 두께 산출, 회귀 시험, 성능 측정을 한다.
 
 #![forbid(unsafe_code)]
 
 mod batch;
+mod bench;
 mod pk266;
 
 use std::path::PathBuf;
@@ -31,6 +32,20 @@ enum Command {
         /// 위치별 추정값을 쓸 CSV 파일
         #[arg(long)]
         csv: Option<PathBuf>,
+    },
+    /// 성능을 잰다. 기준 안이면 종료 코드 0, 아니면 1이다.
+    Bench {
+        /// 재는 대상
+        target: BenchTarget,
+        /// 되풀이 횟수
+        #[arg(long, default_value_t = 100)]
+        runs: usize,
+        /// 볼륨을 나눠 제출하는 조각 수
+        #[arg(long, default_value_t = contomo_recon::DEFAULT_SLABS)]
+        slabs: u32,
+        /// CPU 재구성 시간도 잰다
+        #[arg(long)]
+        cpu: bool,
     },
     /// 공개 데이터를 가져와 프로젝트 파일로 저장한다.
     Import {
@@ -72,12 +87,18 @@ enum RegressTarget {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
+enum BenchTarget {
+    /// 행렬 32소자, 64만 복셀 재구성(AT-04)
+    Recon,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
 enum ImportKind {
     /// BAM 계단형 시편 Pk266의 횡파 줄 스캔 CSV
     Pk266,
 }
 
-/// 종료 코드: 0 성공, 1 회귀 시험 실패, 2 실행하지 못함
+/// 종료 코드: 0 성공, 1 회귀 시험이나 성능 기준 실패, 2 실행하지 못함
 fn main() -> ExitCode {
     match run(Cli::parse()) {
         Ok(true) => ExitCode::SUCCESS,
@@ -112,6 +133,12 @@ fn run(cli: Cli) -> Result<bool, String> {
             }
             Ok(report.passed())
         }
+        Command::Bench {
+            target: BenchTarget::Recon,
+            runs,
+            slabs,
+            cpu,
+        } => bench::recon(runs, slabs, cpu),
         Command::Import {
             kind: ImportKind::Pk266,
             inputs,

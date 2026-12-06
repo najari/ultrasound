@@ -1,8 +1,13 @@
 # 프로젝트 파일 형식
 
-ConTomo 프로젝트 파일(`.contomo`)의 형식 버전 1을 정한다. 구현은 `crates/contomo-io/src/project.rs`와 `npy.rs`다. 형식을 바꾸면 이 문서를 같은 변경에서 고친다(PRD 7.4절).
+ConTomo 프로젝트 파일(`.contomo`)의 형식 버전 2를 정한다. 구현은 `crates/contomo-io/src/project.rs`와 `npy.rs`다. 형식을 바꾸면 이 문서를 같은 변경에서 고친다(PRD 7.4절).
 
-형식 버전 1은 1단계에서 쓰는 것만 담는다. 맵, 볼륨, 주석, 썸네일(설계 문서 5.2절)은 해당 기능을 만드는 단계에서 더한다.
+지금 형식은 2단계까지 쓰는 것만 담는다. 맵, 볼륨, 주석, 썸네일(설계 문서 5.2절)은 해당 기능을 만드는 단계에서 더한다.
+
+| 버전 | 바뀐 것 |
+| --- | --- |
+| 1 | 처음 형식(1단계) |
+| 2 | 교정에 구한 자리(`placement`)와 시각(`recorded_at_unix_s`)을 더했다. 교정 방법에 `surface_wave`를 더했다(2단계, CAL-03과 CAL-04) |
 
 ## 1. 그릇
 
@@ -33,7 +38,7 @@ scans/0001/raw.npy       그 스캔의 원시 파형
 | 필드 | 형 | 내용 |
 | --- | --- | --- |
 | `format` | 문자열 | 항상 `"contomo-project"` |
-| `format_version` | 정수 | 이 문서의 형식은 `1` |
+| `format_version` | 정수 | 이 문서의 형식은 `2` |
 | `created_with` | 문자열 | 파일을 쓴 프로그램과 버전. 참고용이며 읽을 때 쓰지 않는다 |
 | `project.name` | 문자열 | 프로젝트 이름 |
 | `project.structure` | 문자열 | 구조물 |
@@ -48,7 +53,9 @@ scans/0001/raw.npy       그 스캔의 원시 파형
 | --- | --- | --- |
 | `velocity_m_per_s` | 실수 | 음속. 1,000–4,000 |
 | `zero_time_s` | 실수 | 영점 시간. 크기 1 ms 이하 |
-| `method.kind` | 문자열 | `"manual"` 또는 `"two_thickness"` |
+| `method.kind` | 문자열 | `"manual"`, `"two_thickness"`, `"surface_wave"` |
+| `placement` | 객체 또는 null | 교정할 때 탐촉자를 댄 자리. `x_m`, `y_m`, `rotation_deg`. 버전 2부터 |
+| `recorded_at_unix_s` | 정수 또는 null | 교정한 시각. 1970-01-01 00:00:00 UTC부터의 초. 버전 2부터 |
 
 `method.kind`가 `"two_thickness"`면 아래 필드가 더 있다.
 
@@ -56,6 +63,13 @@ scans/0001/raw.npy       그 스캔의 원시 파형
 | --- | --- | --- |
 | `method.references` | 길이 2의 배열 | 기준 두 곳. 각각 `thickness_m`(기준 두께)과 `echo_time_s`(저면 에코 시각, 표본 0번 기준) |
 | `method.half_spacing_m` | 실수 | 계산에 쓴 탐촉자 간격의 절반 |
+
+`method.kind`가 `"surface_wave"`(표면 직접파로 한 자동 교정, 버전 2부터)면 아래 필드가 더 있다.
+
+| 필드 | 형 | 내용 |
+| --- | --- | --- |
+| `method.residual_s` | 실수 | 간격–시각 직선에서 벗어난 정도(제곱평균제곱근) |
+| `method.pairs_used` | 정수 | 직선을 맞추는 데 쓴 쌍의 수 |
 
 ## 5. scans/NNNN/meta.json
 
@@ -94,7 +108,7 @@ scans/0001/raw.npy       그 스캔의 원시 파형
 
 ## 7. 읽고 쓰는 규칙
 
-- **버전**: `format_version`이 프로그램이 아는 값보다 크면 열지 않고 사용자에게 알린다. 작으면 최신 구조로 바꿔 연다. 지금은 버전이 1뿐이어서 바꿀 것이 없다.
+- **버전**: `format_version`이 프로그램이 아는 값보다 크면 열지 않고 사용자에게 알린다. 작으면 최신 구조로 바꿔 연다. 버전 1의 교정에는 자리와 시각이 없으므로 둘을 null로 읽는다.
 - **검사**: 연 뒤에 값의 범위(음속, 영점 시간), 배열 모양, 스캔이 가리키는 교정의 존재, 쌍 수의 일치를 확인한다. 하나라도 어긋나면 어느 항목이 왜 틀렸는지 담은 오류를 낸다.
 - **쓰기**: 같은 폴더에 `<이름>.partial`로 다 쓰고 디스크에 내린 뒤 이름을 바꾼다. 쓰는 도중에 멈춰도 원래 파일은 그대로 남는다.
 - **실수**: JSON의 실수는 쓴 값 그대로 다시 읽힌다(serde\_json의 `float_roundtrip`).

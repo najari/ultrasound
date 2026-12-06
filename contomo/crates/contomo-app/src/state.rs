@@ -6,12 +6,18 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use contomo_core::{Calibration, Hertz, Meters, MetersPerSecond, Seconds};
+use contomo_core::{
+    Calibration, CalibrationRecord, Hertz, Meters, MetersPerSecond, Position, Seconds,
+};
+use contomo_device::{AcquisitionLimits, AcquisitionParams, SimProbe};
 use contomo_dsp::{Echo, Reading, ScanReading, min_measurable_thickness, peak_between};
 use serde::{Deserialize, Serialize};
 
-use crate::engine::{Command, DEFAULT_RATE_HZ, Event, ProcessingParams, ScanSummary, TraceView};
+use crate::engine::{
+    Backend, Command, DEFAULT_RATE_HZ, Event, ProcessingParams, ScanSummary, TraceView, VolumeView,
+};
 use crate::i18n::{Key, Lang};
+use crate::slices::{DisplayParams, Plane, SliceImage, amplitude_db, slice};
 
 /// 화면
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -142,6 +148,33 @@ pub enum Status {
     Error(String),
 }
 
+/// 데이터가 오는 곳
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DeviceKind {
+    #[default]
+    None,
+    /// 파일 재생
+    Replay,
+    Simulator(SimProbe),
+}
+
+/// 실시간 화면의 상태(UI-05)
+#[derive(Default)]
+pub struct LiveView {
+    pub volume: Option<Arc<VolumeView>>,
+    /// 커서가 가리키는 복셀. 모든 단면이 이 한 점을 지난다.
+    pub cursor: [u32; 3],
+    /// B(X–Z), C(X–Y), D(Y–Z) 단면 그림
+    pub images: [Option<SliceImage>; 3],
+    /// 그림을 다시 만들 때마다 오른다. 화면은 이 값이 바뀌면 텍스처를 다시 올린다.
+    pub version: u64,
+    /// 화면이 올려 둔 텍스처와 그때의 `version`
+    pub textures: [Option<(u64, eframe::egui::TextureHandle)>; 3],
+    /// 볼륨이 도착하는 간격[s]. 갱신 속도를 보여 주는 데 쓴다.
+    pub interval_s: Option<f32>,
+    last_volume_at: Option<std::time::Instant>,
+}
+
 /// 글꼴을 어디서 얻었는지
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FontSource {
@@ -166,6 +199,20 @@ pub struct AppState {
     pub selected: usize,
     pub playing: bool,
     pub rate_hz: f64,
+
+    pub device: DeviceKind,
+    /// 장치가 알려 준 이름
+    pub device_model: String,
+    pub acquisition: AcquisitionParams,
+    /// 장치가 받는 수집 조건의 범위
+    pub limits: AcquisitionLimits,
+    pub display: DisplayParams,
+    pub live: LiveView,
+    pub backend: Option<Backend>,
+    /// 자동 교정이 값을 내지 못한 이유. 앞의 교정값을 그대로 쓰고 있다.
+    pub calibration_warning: Option<String>,
+    /// 지금 쓰는 교정의 기록(방법, 자리, 시각)
+    pub calibration_record: Option<CalibrationRecord>,
 
     pub calibration: Calibration,
     /// 편집 중인 음속[m/s]과 영점 시간[µs]. 범위 안이면 교정값이 된다.
@@ -206,6 +253,15 @@ impl AppState {
             selected: 0,
             playing: false,
             rate_hz: DEFAULT_RATE_HZ,
+            device: DeviceKind::None,
+            device_model: String::new(),
+            acquisition: AcquisitionParams::default(),
+            limits: AcquisitionLimits::default(),
+            display: DisplayParams::default(),
+            live: LiveView::default(),
+            backend: None,
+            calibration_warning: None,
+            calibration_record: None,
             calibration,
             velocity_input: calibration.velocity().value(),
             zero_time_input_us: calibration.zero_time().as_micros(),
@@ -239,6 +295,10 @@ impl AppState {
                 half_spacing,
             } => {
                 self.source = Some(source);
+                self.device = DeviceKind::Replay;
+                self.device_model.clear();
+                self.live = LiveView::default();
+                self.calibration_warning = None;
                 self.scans = scans;
                 self.half_spacing = half_spacing;
                 self.readings.clear();
@@ -262,7 +322,40 @@ impl AppState {
                 self.trace = Some(trace);
                 self.refresh_gates();
             }
-            Event::Calibrated(calibration) => {
+            Event::Simulating {
+                probe,
+                model,
+                n_pairs,
+                limits,
+                acquisition,
+            } => {
+                self.device = DeviceKind::Simulator(probe);
+                self.device_model = model;
+                self.limits = limits;
+                self.acquisition = acquisition;
+                self.source = None;
+                self.scans.clear();
+                self.readings.clear();
+                self.trace = None;
+                self.live = LiveView::default();
+                self.calibration_warning = None;
+                self.selected = 0;
+                self.playing = false;
+                self.note.clear();
+                self.status = Status::Info(Key::StatusPaused);
+                // 어레이는 영상을, 탐촉자 한 쌍은 파형을 본다
+                self.tab = if n_pairs > 1 {
+                    Tab::Live
+                } else {
+                    Tab::Waveform
+                };
+            }
+            Event::Volume(view) => self.accept_volume(view),
+            Event::CalibrationWarning(warning) => self.calibration_warning = warning,
+            Event::Backend(backend) => self.backend = Some(backend),
+            Event::Calibrated(record) => {
+                let calibration = record.calibration;
+                self.calibration_record = Some(record);
                 self.calibration = calibration;
                 self.velocity_input = calibration.velocity().value();
                 self.zero_time_input_us = calibration.zero_time().as_micros();
@@ -410,6 +503,105 @@ impl AppState {
         }
         let value = *trace.envelope.get(index as usize)?;
         Some(20.0 * (value.max(1.0e-12) / f64::from(i16::MAX)).log10())
+    }
+
+    /// 새 볼륨을 받는다. 처음이거나 격자가 바뀌었으면 커서를 가운데로 옮긴다.
+    fn accept_volume(&mut self, view: Arc<VolumeView>) {
+        let grid = *view.volume.grid();
+        let same_grid = self
+            .live
+            .volume
+            .as_ref()
+            .is_some_and(|old| *old.volume.grid() == grid);
+        if !same_grid {
+            // 깊이는 영역의 두께가 있으면 거기, 없으면 가운데
+            let depth = view.map.median().map_or(grid.nz() / 2, |d| {
+                grid.nearest(Position {
+                    z: d,
+                    ..Position::default()
+                })[2]
+            });
+            self.live.cursor = [grid.nx() / 2, grid.ny() / 2, depth];
+        }
+        let now = std::time::Instant::now();
+        if let Some(before) = self.live.last_volume_at.replace(now)
+            && self.playing
+        {
+            self.live.interval_s = Some((now - before).as_secs_f32());
+        }
+        self.live.volume = Some(view);
+        self.refresh_slices();
+    }
+
+    /// 커서를 옮긴다(UI-05). 격자 밖이면 가장자리로 자른다. 모든 단면이 다시 그려진다.
+    pub fn set_cursor(&mut self, cursor: [u32; 3]) {
+        let Some(view) = &self.live.volume else {
+            return;
+        };
+        let grid = view.volume.grid();
+        let clamped = [
+            cursor[0].min(grid.nx() - 1),
+            cursor[1].min(grid.ny() - 1),
+            cursor[2].min(grid.nz() - 1),
+        ];
+        if clamped != self.live.cursor {
+            self.live.cursor = clamped;
+            self.refresh_slices();
+        }
+    }
+
+    /// 단면 그림을 다시 만든다. 볼륨, 커서, 표시 조건이 바뀌면 부른다.
+    pub fn refresh_slices(&mut self) {
+        let Some(view) = &self.live.volume else {
+            return;
+        };
+        let [ix, iy, iz] = self.live.cursor;
+        self.live.images = [
+            Some(slice(&view.volume, Plane::Xz, iy, &self.display)),
+            Some(slice(&view.volume, Plane::Xy, iz, &self.display)),
+            Some(slice(&view.volume, Plane::Yz, ix, &self.display)),
+        ];
+        self.live.version += 1;
+    }
+
+    /// 커서가 가리키는 자리의 좌표
+    pub fn cursor_position(&self) -> Option<Position> {
+        let view = self.live.volume.as_ref()?;
+        let [ix, iy, iz] = self.live.cursor;
+        Some(view.volume.grid().position(ix, iy, iz))
+    }
+
+    /// 커서 자리의 볼륨 값[dB]. 볼륨의 최댓값이 0 dB이고 디지털 이득을 더한 값이다.
+    pub fn cursor_amplitude_db(&self) -> Option<f32> {
+        let view = self.live.volume.as_ref()?;
+        let [ix, iy, iz] = self.live.cursor;
+        let value = view.volume.at(ix, iy, iz);
+        Some(amplitude_db(value, view.volume.max()) + self.display.digital_gain_db)
+    }
+
+    /// 커서가 있는 열의 두께 판독
+    pub fn live_reading(&self) -> Option<Reading> {
+        let view = self.live.volume.as_ref()?;
+        let [ix, iy, _] = self.live.cursor;
+        view.map.at(ix, iy).map(|c| c.reading)
+    }
+
+    /// 수집 조건을 장치의 범위 안으로 자르고 장치에 보낸다(UI-06).
+    pub fn commit_acquisition(&mut self) {
+        self.acquisition = self.limits.clamp(&self.acquisition);
+        self.send(Command::SetAcquisition(self.acquisition));
+    }
+
+    /// 표시 조건을 바꿨다. 다시 계산하지 않고 그림만 다시 만든다.
+    pub fn commit_display(&mut self) {
+        self.display.digital_gain_db = self.display.digital_gain_db.clamp(-10.0, 60.0);
+        self.display.range_db = self.display.range_db.clamp(10.0, 60.0);
+        self.refresh_slices();
+    }
+
+    /// 실시간으로 받는 장치인가. 저장한 데이터에서는 수집 조건을 바꿀 수 없다.
+    pub fn is_live(&self) -> bool {
+        matches!(self.device, DeviceKind::Simulator(_))
     }
 
     /// 포화한 표본이 있는가

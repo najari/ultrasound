@@ -14,6 +14,7 @@ contomo-core.workspace = true
 contomo-device.workspace = true
 contomo-dsp.workspace = true
 contomo-io.workspace = true
+contomo-recon.workspace = true
 crossbeam-channel.workspace = true
 eframe.workspace = true
 egui_plot.workspace = true
@@ -23,7 +24,6 @@ serde_json.workspace = true
 
 # 0단계 확인용 예제(spike_bench, spike_window)와 화면 시험이 쓴다
 [dev-dependencies]
-contomo-recon.workspace = true
 contomo-render.workspace = true
 egui_kittest.workspace = true
 glam.workspace = true

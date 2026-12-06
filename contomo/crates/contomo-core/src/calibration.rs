@@ -41,6 +41,13 @@ pub enum CalibrationMethod {
         /// 계산에 쓴 탐촉자 간격의 절반
         half_spacing: Meters,
     },
+    /// 표면 직접파의 도달 시각에서 자동으로 구했다(CAL-03)
+    SurfaceWave {
+        /// 간격–시각 직선에서 벗어난 정도(제곱평균제곱근)
+        residual: Seconds,
+        /// 직선을 맞추는 데 쓴 쌍의 수
+        pairs_used: u32,
+    },
 }
 
 /// 교정값. 범위 검사를 통과한 값만 만들어진다.

@@ -27,6 +27,27 @@ pub struct ScanPlacement {
     pub rotation_deg: f32,
 }
 
+/// 교정 기록(CAL-04). 교정값과 함께 구한 자리와 시각을 남긴다.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CalibrationRecord {
+    pub calibration: Calibration,
+    /// 교정할 때 탐촉자를 댄 자리. 모르면 `None`이다.
+    pub placement: Option<ScanPlacement>,
+    /// 교정한 시각. 1970-01-01 00:00:00 UTC부터의 초다. 모르면 `None`이다.
+    pub recorded_at_unix_s: Option<u64>,
+}
+
+impl CalibrationRecord {
+    /// 자리와 시각이 없는 기록
+    pub fn bare(calibration: Calibration) -> Self {
+        Self {
+            calibration,
+            placement: None,
+            recorded_at_unix_s: None,
+        }
+    }
+}
+
 /// 한 위치에서의 측정
 #[derive(Clone, Debug, PartialEq)]
 pub struct Scan {
@@ -56,7 +77,7 @@ pub enum ProjectError {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Project {
     pub info: ProjectInfo,
-    pub calibrations: Vec<Calibration>,
+    pub calibrations: Vec<CalibrationRecord>,
     pub scans: Vec<Scan>,
 }
 
@@ -117,7 +138,7 @@ mod tests {
     fn project_validate_catches_dangling_calibration_and_pair_mismatch() {
         let cal = Calibration::manual(MetersPerSecond::new(2700.0), Seconds::ZERO).unwrap();
         let good = Project {
-            calibrations: vec![cal],
+            calibrations: vec![CalibrationRecord::bare(cal)],
             scans: vec![scan(Some(0), 1), scan(None, 1)],
             ..Project::default()
         };

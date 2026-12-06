@@ -12,5 +12,7 @@ workspace = true
 [dependencies]
 clap.workspace = true
 contomo-core.workspace = true
+contomo-device.workspace = true
 contomo-dsp.workspace = true
 contomo-io.workspace = true
+contomo-recon.workspace = true

@@ -49,6 +49,7 @@ impl ReplayDevice {
             geometry,
             sample_rate: first.sample_rate(),
             n_samples: first.n_samples(),
+            limits: crate::AcquisitionLimits::default(),
         };
         let mut device = Self {
             info,

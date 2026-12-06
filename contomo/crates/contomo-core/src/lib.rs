@@ -7,9 +7,11 @@ pub mod frame;
 pub mod geometry;
 pub mod project;
 pub mod units;
+pub mod volume;
 
 pub use calibration::{Calibration, CalibrationError, CalibrationMethod, ThicknessReference};
-pub use frame::{FrameError, RawFrame};
+pub use frame::{AnalyticFrame, FrameError, RawFrame};
 pub use geometry::{Element, Pair, PairSet, Position, ProbeGeometry, WaveMode};
-pub use project::{Project, ProjectError, ProjectInfo, Scan, ScanPlacement};
+pub use project::{CalibrationRecord, Project, ProjectError, ProjectInfo, Scan, ScanPlacement};
 pub use units::{Hertz, Meters, MetersPerSecond, Seconds};
+pub use volume::{Volume, VolumeError, VolumeGrid};

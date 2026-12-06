@@ -21,11 +21,20 @@ from pathlib import Path
 import numpy as np
 
 
+# 이 스크립트가 아는 형식 버전(docs/file-format.md)
+KNOWN_VERSIONS = (1, 2)
+
+
 def main(project_path, csv_path=None):
-    archive = np.load(project_path, allow_pickle=False)
+    # 파일을 닫아야 Windows에서 임시 폴더를 지울 수 있다
+    with np.load(project_path, allow_pickle=False) as archive:
+        return check(archive, project_path, csv_path)
+
+
+def check(archive, project_path, csv_path):
     manifest = json.loads(bytes(archive["manifest.json"]))
     assert manifest["format"] == "contomo-project", manifest["format"]
-    assert manifest["format_version"] == 1, manifest["format_version"]
+    assert manifest["format_version"] in KNOWN_VERSIONS, manifest["format_version"]
 
     scans = manifest["scans"]
     assert scans, "스캔이 없다"
@@ -51,7 +60,6 @@ def main(project_path, csv_path=None):
             compared += 1
         print(f"{csv_path}: 원시 파형 {compared}개가 비트 단위로 같다")
     return 0
-
 
 def self_test(cli):
     """작은 CSV를 만들어 contomo-cli로 가져오고 그 결과를 확인한다."""

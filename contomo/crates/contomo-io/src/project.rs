@@ -15,9 +15,9 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use contomo_core::{
-    Calibration, CalibrationMethod, Element, Hertz, Meters, MetersPerSecond, Pair, PairSet,
-    Position, ProbeGeometry, Project, ProjectInfo, RawFrame, Scan, ScanPlacement, Seconds,
-    ThicknessReference, WaveMode,
+    Calibration, CalibrationMethod, CalibrationRecord, Element, Hertz, Meters, MetersPerSecond,
+    Pair, PairSet, Position, ProbeGeometry, Project, ProjectInfo, RawFrame, Scan, ScanPlacement,
+    Seconds, ThicknessReference, WaveMode,
 };
 use serde::{Deserialize, Serialize};
 use zip::write::SimpleFileOptions;
@@ -26,7 +26,7 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 use crate::npy;
 
 /// 이 프로그램이 쓰는 형식 버전
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 /// `manifest.json`의 `format` 값
 pub const FORMAT_NAME: &str = "contomo-project";
 
@@ -85,6 +85,12 @@ struct CalibrationDto {
     velocity_m_per_s: f64,
     zero_time_s: f64,
     method: MethodDto,
+    /// 교정할 때 탐촉자를 댄 자리. 형식 버전 2에서 생겼다.
+    #[serde(default)]
+    placement: Option<PlacementDto>,
+    /// 교정한 시각(1970-01-01 UTC부터의 초). 형식 버전 2에서 생겼다.
+    #[serde(default)]
+    recorded_at_unix_s: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -94,6 +100,11 @@ enum MethodDto {
     TwoThickness {
         references: [ReferenceDto; 2],
         half_spacing_m: f64,
+    },
+    /// 형식 버전 2에서 생겼다.
+    SurfaceWave {
+        residual_s: f64,
+        pairs_used: u32,
     },
 }
 
@@ -158,8 +169,15 @@ enum PairsDto {
     },
 }
 
-fn calibration_to_dto(c: &Calibration) -> CalibrationDto {
+fn calibration_to_dto(record: &CalibrationRecord) -> CalibrationDto {
+    let c = &record.calibration;
     CalibrationDto {
+        placement: record.placement.map(|p| PlacementDto {
+            x_m: p.x.value(),
+            y_m: p.y.value(),
+            rotation_deg: p.rotation_deg,
+        }),
+        recorded_at_unix_s: record.recorded_at_unix_s,
         velocity_m_per_s: c.velocity().value(),
         zero_time_s: c.zero_time().value(),
         method: match c.method() {
@@ -174,11 +192,21 @@ fn calibration_to_dto(c: &Calibration) -> CalibrationDto {
                 }),
                 half_spacing_m: half_spacing.value(),
             },
+            CalibrationMethod::SurfaceWave {
+                residual,
+                pairs_used,
+            } => MethodDto::SurfaceWave {
+                residual_s: residual.value(),
+                pairs_used,
+            },
         },
     }
 }
 
-fn calibration_from_dto(dto: CalibrationDto, entry: &str) -> Result<Calibration, ProjectFileError> {
+fn calibration_from_dto(
+    dto: CalibrationDto,
+    entry: &str,
+) -> Result<CalibrationRecord, ProjectFileError> {
     let method = match dto.method {
         MethodDto::Manual => CalibrationMethod::Manual,
         MethodDto::TwoThickness {
@@ -191,13 +219,29 @@ fn calibration_from_dto(dto: CalibrationDto, entry: &str) -> Result<Calibration,
             }),
             half_spacing: Meters::new(half_spacing_m),
         },
+        MethodDto::SurfaceWave {
+            residual_s,
+            pairs_used,
+        } => CalibrationMethod::SurfaceWave {
+            residual: Seconds::new(residual_s),
+            pairs_used,
+        },
     };
-    Calibration::new(
+    let calibration = Calibration::new(
         MetersPerSecond::new(dto.velocity_m_per_s),
         Seconds::new(dto.zero_time_s),
         method,
     )
-    .map_err(|e| invalid(entry, e))
+    .map_err(|e| invalid(entry, e))?;
+    Ok(CalibrationRecord {
+        calibration,
+        placement: dto.placement.map(|p| ScanPlacement {
+            x: Meters::new(p.x_m),
+            y: Meters::new(p.y_m),
+            rotation_deg: p.rotation_deg,
+        }),
+        recorded_at_unix_s: dto.recorded_at_unix_s,
+    })
 }
 
 fn scan_to_dto(scan: &Scan) -> ScanDto {
@@ -556,13 +600,34 @@ mod tests {
             half_spacing: Meters::from_mm(25.0),
         };
         let calibrations = vec![
-            Calibration::manual(MetersPerSecond::new(2700.0), Seconds::ZERO).unwrap(),
-            Calibration::new(
-                MetersPerSecond::new(2758.0),
-                Seconds::from_micros(29.2),
-                two,
-            )
-            .unwrap(),
+            CalibrationRecord::bare(
+                Calibration::manual(MetersPerSecond::new(2700.0), Seconds::ZERO).unwrap(),
+            ),
+            CalibrationRecord {
+                calibration: Calibration::new(
+                    MetersPerSecond::new(2758.0),
+                    Seconds::from_micros(29.2),
+                    two,
+                )
+                .unwrap(),
+                placement: Some(ScanPlacement {
+                    x: Meters::from_mm(120.0),
+                    y: Meters::from_mm(400.0),
+                    rotation_deg: 0.0,
+                }),
+                recorded_at_unix_s: Some(1_796_515_200),
+            },
+            CalibrationRecord::bare(
+                Calibration::new(
+                    MetersPerSecond::new(2691.0),
+                    Seconds::from_micros(15.9),
+                    CalibrationMethod::SurfaceWave {
+                        residual: Seconds::from_micros(0.4),
+                        pairs_used: 172,
+                    },
+                )
+                .unwrap(),
+            ),
         ];
 
         let single = Scan {
@@ -654,6 +719,7 @@ mod tests {
             [
                 "calibration/0001.json",
                 "calibration/0002.json",
+                "calibration/0003.json",
                 "manifest.json",
                 "scans/0001/meta.json",
                 "scans/0001/raw.npy",
@@ -723,18 +789,43 @@ mod tests {
     }
 
     #[test]
+    fn dat_04_open_reads_format_version_1() {
+        // 버전 1의 교정에는 자리와 시각이 없고 자동 교정도 없다
+        let mut project = sample_project();
+        project.calibrations.truncate(2);
+        project.calibrations[1].placement = None;
+        project.calibrations[1].recorded_at_unix_s = None;
+        let strip = |content: Vec<u8>| {
+            let mut value: serde_json::Value = serde_json::from_slice(&content).unwrap();
+            let fields = value.as_object_mut().unwrap();
+            assert!(fields.remove("placement").is_some());
+            assert!(fields.remove("recorded_at_unix_s").is_some());
+            serde_json::to_vec(&value).unwrap()
+        };
+        let mut bytes = rewrite(&archive(&project), "manifest.json", |content| {
+            String::from_utf8(content)
+                .unwrap()
+                .replace("\"format_version\": 2", "\"format_version\": 1")
+                .into_bytes()
+        });
+        bytes = rewrite(&bytes, "calibration/0001.json", strip);
+        bytes = rewrite(&bytes, "calibration/0002.json", strip);
+        assert_eq!(read_archive(Cursor::new(bytes)).unwrap(), project);
+    }
+
+    #[test]
     fn dat_04_open_refuses_a_newer_format() {
         let bytes = rewrite(&archive(&sample_project()), "manifest.json", |content| {
             String::from_utf8(content)
                 .unwrap()
-                .replace("\"format_version\": 1", "\"format_version\": 2")
+                .replace("\"format_version\": 2", "\"format_version\": 3")
                 .into_bytes()
         });
         assert!(matches!(
             read_archive(Cursor::new(bytes)),
             Err(ProjectFileError::NewerFormat {
-                found: 2,
-                supported: 1
+                found: 3,
+                supported: 2
             })
         ));
     }

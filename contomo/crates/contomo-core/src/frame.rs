@@ -127,6 +127,104 @@ impl RawFrame {
     }
 }
 
+/// 전처리한 프레임. 쌍마다의 해석 신호이며 재구성의 입력이다.
+///
+/// 값은 `[쌍, 표본]` 순서의 `[실수부, 허수부]`다.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnalyticFrame {
+    n_pairs: u32,
+    n_samples: u32,
+    sample_rate: Hertz,
+    iq: Vec<[f32; 2]>,
+    saturated: usize,
+}
+
+impl AnalyticFrame {
+    pub fn new(
+        n_pairs: u32,
+        n_samples: u32,
+        sample_rate: Hertz,
+        iq: Vec<[f32; 2]>,
+    ) -> Result<Self, FrameError> {
+        if n_pairs == 0 || n_samples == 0 {
+            return Err(FrameError::Empty);
+        }
+        let expected = n_pairs as usize * n_samples as usize;
+        if iq.len() != expected {
+            return Err(FrameError::LengthMismatch {
+                pairs: n_pairs,
+                samples: n_samples,
+                expected,
+                actual: iq.len(),
+            });
+        }
+        if !(sample_rate.is_finite() && sample_rate.value() > 0.0) {
+            return Err(FrameError::BadSampleRate(sample_rate.value()));
+        }
+        Ok(Self {
+            n_pairs,
+            n_samples,
+            sample_rate,
+            iq,
+            saturated: 0,
+        })
+    }
+
+    /// 원시 파형에서 센 포화 표본의 수를 붙인다.
+    pub fn with_saturated(mut self, saturated: usize) -> Self {
+        self.saturated = saturated;
+        self
+    }
+
+    pub fn n_pairs(&self) -> u32 {
+        self.n_pairs
+    }
+
+    pub fn n_samples(&self) -> u32 {
+        self.n_samples
+    }
+
+    pub fn sample_rate(&self) -> Hertz {
+        self.sample_rate
+    }
+
+    pub fn iq(&self) -> &[[f32; 2]] {
+        &self.iq
+    }
+
+    /// 쌍 하나의 해석 신호를 고칠 수 있게 내준다. 표면파 억제처럼 표본마다 가중을 곱할 때 쓴다.
+    pub fn pair_mut(&mut self, index: u32) -> Option<&mut [[f32; 2]]> {
+        if index >= self.n_pairs {
+            return None;
+        }
+        let start = index as usize * self.n_samples as usize;
+        self.iq.get_mut(start..start + self.n_samples as usize)
+    }
+
+    pub fn saturated_samples(&self) -> usize {
+        self.saturated
+    }
+
+    /// 쌍 하나의 해석 신호
+    pub fn pair(&self, index: u32) -> Option<&[[f32; 2]]> {
+        if index >= self.n_pairs {
+            return None;
+        }
+        let start = index as usize * self.n_samples as usize;
+        self.iq.get(start..start + self.n_samples as usize)
+    }
+
+    /// 쌍 하나의 포락선
+    pub fn envelope(&self, index: u32) -> Option<Vec<f64>> {
+        Some(
+            self.pair(index)?
+                .iter()
+                .map(|[re, im]| f64::from(*re).hypot(f64::from(*im)))
+                .collect(),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

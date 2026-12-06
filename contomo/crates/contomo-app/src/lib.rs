@@ -8,6 +8,7 @@
 pub mod engine;
 pub mod fonts;
 pub mod i18n;
+pub mod slices;
 pub mod state;
 pub mod ui;
 

@@ -21,7 +21,7 @@
 
 ## 소프트웨어 개발
 
-[contomo/](contomo/)에서 ConTomo를 개발한다. 1단계(오프라인 뷰어)까지 만들었다. 저장한 줄 스캔 데이터를 열어 파형을 보고, 교정하고, 두께를 구한다. 단계별 결과는 [0단계 기록](contomo/docs/spike.md)과 [1단계 기록](contomo/docs/phase1.md)에 있다.
+[contomo/](contomo/)에서 ConTomo를 개발한다. 2단계(재구성 엔진)까지 만들었다. 저장한 줄 스캔 데이터에서 두께를 구하고, 시뮬레이터의 어레이 데이터를 GPU로 재구성해 단면 영상을 본다. 단계별 결과는 [0단계 기록](contomo/docs/spike.md), [1단계 기록](contomo/docs/phase1.md), [2단계 기록](contomo/docs/phase2.md)에 있다.
 
 ## 두께 산출 알고리즘 검증
 

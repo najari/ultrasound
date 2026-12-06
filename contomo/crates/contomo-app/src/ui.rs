@@ -1,18 +1,20 @@
-//! 화면 그리기(UI-01–UI-04, 설계 문서 7절).
+//! 화면 그리기(UI-01–UI-06, 설계 문서 7절).
 //!
 //! 여기서는 상태를 읽어 그리고 [`Action`](crate::state::Action)을 내는 일만 한다.
 //! 계산과 입출력은 처리 스레드가 한다.
 
 use std::ops::RangeInclusive;
 
-use contomo_core::{Hertz, Meters, Seconds};
+use contomo_core::{CalibrationMethod, Hertz, Meters, Position, Seconds};
+use contomo_device::SimProbe;
 use contomo_dsp::{Reading, Unreadable};
 use eframe::egui;
-use egui_plot::{Axis, Legend, Line, Plot, Span, VLine};
+use egui_plot::{Axis, HLine, Legend, Line, Plot, PlotImage, PlotPoint, Span, VLine};
 
-use crate::engine::Command;
+use crate::engine::{Backend, Command};
 use crate::i18n::{Key, Lang, tr};
-use crate::state::{Action, AppState, Density, FontSource, LengthUnit, Status, Tab};
+use crate::slices::{Colormap, Smoothing};
+use crate::state::{Action, AppState, Density, DeviceKind, FontSource, LengthUnit, Status, Tab};
 
 /// 조정 패널의 폭[px]
 const ADJUST_WIDTH: f32 = 360.0;
@@ -55,18 +57,32 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState) {
     let lang = state.settings.lang;
 
     egui::Panel::top("tabs").show(ui, |ui| tabs(ui, state, lang));
-    egui::Panel::top("readout").show(ui, |ui| readout(ui, state, lang));
+    egui::Panel::top("readout").show(ui, |ui| {
+        if state.tab == Tab::Live {
+            live_readout(ui, state, lang);
+        } else {
+            readout(ui, state, lang);
+        }
+    });
     egui::Panel::bottom("status").show(ui, |ui| status(ui, state, lang));
 
-    match state.tab {
-        Tab::Waveform => {
+    let side =
+        |ui: &mut egui::Ui, state: &mut AppState, body: fn(&mut egui::Ui, &mut AppState, Lang)| {
             egui::Panel::right("adjust")
                 .exact_size(ADJUST_WIDTH)
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical()
                         .auto_shrink(false)
-                        .show(ui, |ui| adjust(ui, state, lang));
+                        .show(ui, |ui| body(ui, state, lang));
                 });
+        };
+    match state.tab {
+        Tab::Live => {
+            side(ui, state, live_adjust);
+            egui::CentralPanel::default().show(ui, |ui| live_views(ui, state, lang));
+        }
+        Tab::Waveform => {
+            side(ui, state, adjust);
             egui::CentralPanel::default().show(ui, |ui| waveform(ui, state, lang));
         }
         Tab::Settings => {
@@ -76,11 +92,11 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState) {
                     .show(ui, |ui| settings(ui, state, lang));
             });
         }
-        Tab::Live | Tab::Map | Tab::Analysis => {
-            let key = match state.tab {
-                Tab::Live => Key::LaterLive,
-                Tab::Map => Key::LaterMap,
-                _ => Key::LaterAnalysis,
+        Tab::Map | Tab::Analysis => {
+            let key = if state.tab == Tab::Map {
+                Key::LaterMap
+            } else {
+                Key::LaterAnalysis
             };
             egui::CentralPanel::default().show(ui, |ui| {
                 ui.centered_and_justified(|ui| ui.label(tr(lang, key)));
@@ -95,8 +111,13 @@ fn tabs(ui: &mut egui::Ui, state: &mut AppState, lang: Lang) {
             ui.selectable_value(&mut state.tab, tab, tr(lang, tab.key()));
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if let Some(name) = state.source.as_ref().and_then(|p| p.file_name()) {
-                ui.add(egui::Label::new(name.to_string_lossy()).truncate());
+            let name = match (&state.source, state.device) {
+                (Some(path), _) => path.file_name().map(|n| n.to_string_lossy().into_owned()),
+                (None, DeviceKind::Simulator(_)) => Some(state.device_model.clone()),
+                _ => None,
+            };
+            if let Some(name) = name {
+                ui.add(egui::Label::new(name).truncate());
             }
         });
     });
@@ -187,6 +208,48 @@ fn readout(ui: &mut egui::Ui, state: &AppState, lang: Lang) {
     });
 }
 
+/// 실시간 화면의 수치 표시줄: 진폭, 커서 좌표, 두께, 음속, 이득, 갱신 속도
+fn live_readout(ui: &mut egui::Ui, state: &AppState, lang: Lang) {
+    let unit = state.settings.length_unit;
+    let none = tr(lang, Key::NoValue);
+    ui.horizontal(|ui| {
+        let amplitude = state
+            .cursor_amplitude_db()
+            .map_or(none.to_owned(), |db| format!("{db:.1} dB"));
+        cell(ui, tr(lang, Key::ReadAmplitude), &amplitude);
+        let position = state.cursor_position().map_or(none.to_owned(), |p| {
+            format!(
+                "X {} · Y {} · Z {}",
+                unit.format(p.x),
+                unit.format(p.y),
+                unit.format(p.z)
+            )
+        });
+        cell(ui, tr(lang, Key::ReadPosition), &position);
+        cell(
+            ui,
+            tr(lang, Key::ReadThickness),
+            &reading_text(state.live_reading(), unit, lang),
+        );
+        cell(
+            ui,
+            tr(lang, Key::ReadVelocity),
+            &format!("{:.0} m/s", state.calibration.velocity().value()),
+        );
+        cell(
+            ui,
+            tr(lang, Key::ReadGain),
+            &format!("{:.0} dB", state.acquisition.gain_db),
+        );
+        let rate = state
+            .live
+            .interval_s
+            .filter(|s| *s > 0.0)
+            .map_or(none.to_owned(), |s| format!("{:.1} /s", 1.0 / s));
+        cell(ui, tr(lang, Key::ReadRate), &rate);
+    });
+}
+
 fn status(ui: &mut egui::Ui, state: &AppState, lang: Lang) {
     ui.horizontal(|ui| {
         match &state.status {
@@ -210,19 +273,32 @@ fn status(ui: &mut egui::Ui, state: &AppState, lang: Lang) {
                 );
             }
         }
+        let warn = ui.visuals().warn_fg_color;
         if state.saturated() {
             ui.separator();
-            ui.colored_label(ui.visuals().warn_fg_color, tr(lang, Key::StatusSaturated));
+            ui.colored_label(warn, tr(lang, Key::StatusSaturated));
         }
-        if !state.scans.is_empty() {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        // 자동 교정이 실패해 앞의 값을 쓰고 있다(CAL-03)
+        if let Some(reason) = &state.calibration_warning {
+            ui.separator();
+            ui.colored_label(warn, format!("{}: {reason}", tr(lang, Key::CalWarning)));
+        }
+        // GPU를 쓸 수 없어 CPU로 계산하고 있다(PRC-06)
+        if state.backend == Some(Backend::Cpu) {
+            ui.separator();
+            ui.colored_label(warn, tr(lang, Key::BackendCpu));
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if !state.scans.is_empty() {
                 ui.label(format!(
                     "{}{}",
                     state.scans.len(),
                     tr(lang, Key::StatusScans)
                 ));
-            });
-        }
+            } else if let Some(Backend::Gpu(name)) = &state.backend {
+                ui.add(egui::Label::new(name).truncate());
+            }
+        });
     });
 }
 
@@ -261,6 +337,35 @@ fn stepper(
     *value != before
 }
 
+/// 정해진 값 가운데 하나를 고르는 한 줄. 값이 바뀌었으면 `true`.
+fn chooser<T: PartialEq + Copy>(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut T,
+    options: &[(T, String)],
+) -> bool {
+    let before = *value;
+    ui.horizontal(|ui| {
+        let name = ui.label(label).id;
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let shown = options
+                .iter()
+                .find(|(option, _)| option == value)
+                .map_or(String::new(), |(_, text)| text.clone());
+            egui::ComboBox::from_id_salt(label)
+                .selected_text(shown)
+                .show_ui(ui, |ui| {
+                    for (option, text) in options {
+                        ui.selectable_value(value, *option, text);
+                    }
+                })
+                .response
+                .labelled_by(name);
+        });
+    });
+    *value != before
+}
+
 /// 구획의 제목을 그린다. 제목의 id를 돌려주어 구획 안의 위젯에 이름으로 붙일 수 있게 한다.
 fn section(ui: &mut egui::Ui, title: &str) -> egui::Id {
     ui.add_space(6.0);
@@ -269,12 +374,63 @@ fn section(ui: &mut egui::Ui, title: &str) -> egui::Id {
     id
 }
 
+fn value_row(ui: &mut egui::Ui, name: &str, value: &str) {
+    ui.horizontal(|ui| {
+        ui.label(name);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.strong(value);
+        });
+    });
+}
+
+/// 음속과 영점 시간, 교정 기록. 자동 교정을 켜면 값 칸이 잠긴다.
+fn calibration_rows(ui: &mut egui::Ui, state: &mut AppState, lang: Lang, locked: bool) {
+    ui.add_enabled_ui(!locked, |ui| {
+        let mut changed = stepper(
+            ui,
+            tr(lang, Key::Velocity),
+            &mut state.velocity_input,
+            10.0,
+            1000.0..=4000.0,
+            0,
+            " m/s",
+        );
+        changed |= stepper(
+            ui,
+            tr(lang, Key::ZeroTime),
+            &mut state.zero_time_input_us,
+            0.5,
+            -100.0..=500.0,
+            1,
+            " µs",
+        );
+        if changed {
+            state.commit_calibration();
+        }
+    });
+    // 교정 기록(CAL-04): 구한 방법과 잔차
+    if let Some(record) = state.calibration_record {
+        let method = match record.calibration.method() {
+            CalibrationMethod::Manual => tr(lang, Key::MethodManual).to_owned(),
+            CalibrationMethod::TwoThickness { .. } => tr(lang, Key::MethodTwoThickness).to_owned(),
+            CalibrationMethod::SurfaceWave { residual, .. } => format!(
+                "{} · {} {}",
+                tr(lang, Key::MethodSurfaceWave),
+                tr(lang, Key::CalResidual),
+                micros(residual)
+            ),
+        };
+        value_row(ui, tr(lang, Key::CalMethod), &method);
+    }
+}
+
 fn adjust(ui: &mut egui::Ui, state: &mut AppState, lang: Lang) {
     let unit = state.settings.length_unit;
     let has_data = !state.scans.is_empty();
+    let has_signal = has_data || state.is_live();
 
     section(ui, tr(lang, Key::SecPlayback));
-    ui.add_enabled_ui(has_data, |ui| {
+    ui.add_enabled_ui(has_signal, |ui| {
         ui.horizontal(|ui| {
             if state.playing {
                 if ui.button(tr(lang, Key::Pause)).clicked() {
@@ -283,23 +439,21 @@ fn adjust(ui: &mut egui::Ui, state: &mut AppState, lang: Lang) {
             } else if ui.button(tr(lang, Key::Play)).clicked() {
                 state.send(Command::Play);
             }
-            if ui.button(tr(lang, Key::Restart)).clicked() {
+            if ui
+                .add_enabled(has_data, egui::Button::new(tr(lang, Key::Restart)))
+                .clicked()
+            {
                 state.send(Command::Restart);
             }
         });
-        let mut number = (state.selected + 1) as f64;
-        let last = state.scans.len().max(1) as f64;
-        if stepper(
-            ui,
-            tr(lang, Key::ScanNumber),
-            &mut number,
-            1.0,
-            1.0..=last,
-            0,
-            "",
-        ) {
-            state.select(number as usize - 1);
-        }
+        ui.add_enabled_ui(has_data, |ui| {
+            let mut number = (state.selected + 1) as f64;
+            let last = state.scans.len().max(1) as f64;
+            let label = tr(lang, Key::ScanNumber);
+            if stepper(ui, label, &mut number, 1.0, 1.0..=last, 0, "") {
+                state.select(number as usize - 1);
+            }
+        });
         let mut rate = state.rate_hz;
         if stepper(
             ui,
@@ -316,27 +470,7 @@ fn adjust(ui: &mut egui::Ui, state: &mut AppState, lang: Lang) {
     });
 
     section(ui, tr(lang, Key::SecCalibration));
-    let mut changed = stepper(
-        ui,
-        tr(lang, Key::Velocity),
-        &mut state.velocity_input,
-        10.0,
-        1000.0..=4000.0,
-        0,
-        " m/s",
-    );
-    changed |= stepper(
-        ui,
-        tr(lang, Key::ZeroTime),
-        &mut state.zero_time_input_us,
-        0.5,
-        -100.0..=500.0,
-        1,
-        " µs",
-    );
-    if changed {
-        state.commit_calibration();
-    }
+    calibration_rows(ui, state, lang, false);
 
     ui.add_space(4.0);
     ui.label(tr(lang, Key::TwoThickness));
@@ -361,15 +495,8 @@ fn adjust(ui: &mut egui::Ui, state: &mut AppState, lang: Lang) {
         });
         let mut mm = state.references[slot].thickness.as_mm();
         ui.push_id(("known", slot), |ui| {
-            if stepper(
-                ui,
-                tr(lang, Key::KnownThickness),
-                &mut mm,
-                1.0,
-                10.0..=3000.0,
-                1,
-                " mm",
-            ) {
+            let label = tr(lang, Key::KnownThickness);
+            if stepper(ui, label, &mut mm, 1.0, 10.0..=3000.0, 1, " mm") {
                 state.references[slot].thickness = Meters::from_mm(mm);
             }
         });
@@ -385,7 +512,7 @@ fn adjust(ui: &mut egui::Ui, state: &mut AppState, lang: Lang) {
     section(ui, tr(lang, Key::SecProcessing));
     let mut khz = state.processing.center.as_khz();
     let mut dead_us = state.processing.dead_time.as_micros();
-    let mut processing_changed = stepper(
+    let mut changed = stepper(
         ui,
         tr(lang, Key::CenterFreq),
         &mut khz,
@@ -394,7 +521,7 @@ fn adjust(ui: &mut egui::Ui, state: &mut AppState, lang: Lang) {
         0,
         " kHz",
     );
-    processing_changed |= stepper(
+    changed |= stepper(
         ui,
         tr(lang, Key::DeadTime),
         &mut dead_us,
@@ -403,20 +530,18 @@ fn adjust(ui: &mut egui::Ui, state: &mut AppState, lang: Lang) {
         0,
         " µs",
     );
-    ui.horizontal(|ui| {
-        ui.label(tr(lang, Key::MinThickness));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(unit.format(state.min_thickness()));
-        });
-    });
-    let mut mute = state.processing.surface_mute.is_some();
-    if ui.checkbox(&mut mute, tr(lang, Key::SurfaceMute)).changed() {
-        // 영점 시간부터 불감대의 절반까지를 줄인다
-        state.processing.surface_mute =
-            mute.then(|| state.calibration.zero_time() + state.processing.dead_time / 2.0);
-        processing_changed = true;
-    }
-    if processing_changed {
+    value_row(
+        ui,
+        tr(lang, Key::MinThickness),
+        &unit.format(state.min_thickness()),
+    );
+    changed |= ui
+        .checkbox(
+            &mut state.processing.surface_mute,
+            tr(lang, Key::SurfaceMute),
+        )
+        .changed();
+    if changed {
         state.processing.center = Hertz::from_khz(khz);
         state.processing.dead_time = Seconds::from_micros(dead_us);
         state.commit_processing();
@@ -463,25 +588,15 @@ fn adjust(ui: &mut egui::Ui, state: &mut AppState, lang: Lang) {
         let peak = state.gates[index]
             .peak
             .map_or(tr(lang, Key::NoValue).to_owned(), |p| micros(p.time));
-        ui.horizontal(|ui| {
-            ui.label(tr(lang, Key::GatePeak));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.strong(peak);
-            });
-        });
+        value_row(ui, tr(lang, Key::GatePeak), &peak);
     }
     if gates_changed {
         state.refresh_gates();
     }
-    ui.horizontal(|ui| {
-        ui.label(tr(lang, Key::GateDifference));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let difference = state
-                .gate_difference()
-                .map_or(tr(lang, Key::NoValue).to_owned(), micros);
-            ui.strong(difference);
-        });
-    });
+    let difference = state
+        .gate_difference()
+        .map_or(tr(lang, Key::NoValue).to_owned(), micros);
+    value_row(ui, tr(lang, Key::GateDifference), &difference);
 
     let note_title = section(ui, tr(lang, Key::SecNote));
     let note = ui
@@ -495,6 +610,371 @@ fn adjust(ui: &mut egui::Ui, state: &mut AppState, lang: Lang) {
         .labelled_by(note_title);
     if note.changed() {
         state.commit_note();
+    }
+}
+
+/// 실시간 화면의 조정 패널: 설계 문서 7.2절의 열세 항목(UI-06)
+fn live_adjust(ui: &mut egui::Ui, state: &mut AppState, lang: Lang) {
+    let live = state.is_live();
+    ui.add_enabled_ui(live, |ui| {
+        ui.horizontal(|ui| {
+            if state.playing {
+                if ui.button(tr(lang, Key::MeasureStop)).clicked() {
+                    state.send(Command::Pause);
+                }
+            } else if ui.button(tr(lang, Key::MeasureStart)).clicked() {
+                state.send(Command::Play);
+            }
+        });
+    });
+
+    // --- 장치에 전송하는 항목. 저장한 데이터에서는 읽기만 한다. ---
+    section(ui, tr(lang, Key::SecAcquisition));
+    ui.add_enabled_ui(live, |ui| {
+        let limits = state.limits;
+        let mut a = state.acquisition;
+        let (mut khz, mut cycles, mut gain) = (
+            a.frequency.as_khz(),
+            f64::from(a.half_cycles),
+            f64::from(a.gain_db),
+        );
+        let (mut slope, mut delay, mut averages) = (
+            f64::from(a.tgc_slope_db_per_us),
+            a.tgc_delay.as_micros(),
+            f64::from(a.averages),
+        );
+        let mut changed = stepper(
+            ui,
+            tr(lang, Key::AcqFrequency),
+            &mut khz,
+            5.0,
+            limits.frequency.0.as_khz()..=limits.frequency.1.as_khz(),
+            0,
+            " kHz",
+        );
+        changed |= stepper(
+            ui,
+            tr(lang, Key::AcqHalfCycles),
+            &mut cycles,
+            0.5,
+            f64::from(limits.half_cycles.0)..=f64::from(limits.half_cycles.1),
+            1,
+            "",
+        );
+        changed |= stepper(
+            ui,
+            tr(lang, Key::AcqGain),
+            &mut gain,
+            1.0,
+            f64::from(limits.gain_db.0)..=f64::from(limits.gain_db.1),
+            0,
+            " dB",
+        );
+        changed |= stepper(
+            ui,
+            tr(lang, Key::AcqTgcSlope),
+            &mut slope,
+            0.01,
+            f64::from(limits.tgc_slope_db_per_us.0)..=f64::from(limits.tgc_slope_db_per_us.1),
+            2,
+            " dB/µs",
+        );
+        changed |= stepper(
+            ui,
+            tr(lang, Key::AcqTgcDelay),
+            &mut delay,
+            10.0,
+            limits.tgc_delay.0.as_micros()..=limits.tgc_delay.1.as_micros(),
+            0,
+            " µs",
+        );
+        changed |= stepper(
+            ui,
+            tr(lang, Key::AcqAverages),
+            &mut averages,
+            1.0,
+            f64::from(limits.averages.0)..=f64::from(limits.averages.1),
+            0,
+            "",
+        );
+        // 깊이 범위는 정해진 값 가운데 장치가 받는 것만 고른다
+        let depths: Vec<(u32, String)> = [500u32, 1000, 2000, 2700]
+            .into_iter()
+            .filter(|mm| {
+                let d = Meters::from_mm(f64::from(*mm));
+                d >= limits.depth_range.0 && d <= limits.depth_range.1
+            })
+            .map(|mm| (mm, format!("{:.1} m", f64::from(mm) / 1000.0)))
+            .collect();
+        let mut depth_mm = a.depth_range.as_mm().round() as u32;
+        changed |= chooser(ui, tr(lang, Key::AcqDepth), &mut depth_mm, &depths);
+        if changed {
+            a.frequency = Hertz::from_khz(khz);
+            a.half_cycles = cycles as f32;
+            a.gain_db = gain as f32;
+            a.tgc_slope_db_per_us = slope as f32;
+            a.tgc_delay = Seconds::from_micros(delay);
+            a.averages = averages as u16;
+            a.depth_range = Meters::from_mm(f64::from(depth_mm));
+            state.acquisition = a;
+            state.commit_acquisition();
+        }
+    });
+
+    // --- 다시 계산하는 항목 ---
+    section(ui, tr(lang, Key::SecProcessing));
+    let mut p = state.processing;
+    let mut changed = ui
+        .checkbox(&mut p.auto_velocity, tr(lang, Key::ProcAutoVelocity))
+        .changed();
+    calibration_rows(ui, state, lang, p.auto_velocity);
+    let mut bandwidth = p.bandwidth.as_khz();
+    changed |= stepper(
+        ui,
+        tr(lang, Key::ProcBandwidth),
+        &mut bandwidth,
+        5.0,
+        10.0..=100.0,
+        0,
+        " kHz",
+    );
+    changed |= ui
+        .checkbox(&mut p.surface_mute, tr(lang, Key::SurfaceMute))
+        .changed();
+    let voxels: Vec<(u32, String)> = [25u32, 50, 100]
+        .into_iter()
+        .map(|tenths| (tenths, format!("{:.1} mm", f64::from(tenths) / 10.0)))
+        .collect();
+    let mut voxel = (p.voxel.as_mm() * 10.0).round() as u32;
+    changed |= chooser(ui, tr(lang, Key::ProcVoxel), &mut voxel, &voxels);
+    if changed {
+        p.bandwidth = Hertz::from_khz(bandwidth);
+        p.voxel = Meters::from_mm(f64::from(voxel) / 10.0);
+        state.processing = p;
+        state.commit_processing();
+    }
+
+    // --- 표시만 바꾸는 항목 ---
+    section(ui, tr(lang, Key::SecDisplay));
+    let mut d = state.display;
+    let (mut gain, mut range) = (f64::from(d.digital_gain_db), f64::from(d.range_db));
+    let mut changed = stepper(
+        ui,
+        tr(lang, Key::DispGain),
+        &mut gain,
+        1.0,
+        -10.0..=60.0,
+        0,
+        " dB",
+    );
+    let maps: Vec<(Colormap, String)> = Colormap::ALL
+        .into_iter()
+        .map(|map| {
+            let key = match map {
+                Colormap::Heat => Key::ColorHeat,
+                Colormap::Gray => Key::ColorGray,
+                Colormap::Viridis => Key::ColorViridis,
+                Colormap::Jet => Key::ColorJet,
+            };
+            (map, tr(lang, key).to_owned())
+        })
+        .collect();
+    changed |= chooser(ui, tr(lang, Key::DispColormap), &mut d.colormap, &maps);
+    changed |= stepper(
+        ui,
+        tr(lang, Key::DispRange),
+        &mut range,
+        5.0,
+        10.0..=60.0,
+        0,
+        " dB",
+    );
+    let levels: Vec<(Smoothing, String)> = Smoothing::ALL
+        .into_iter()
+        .map(|level| {
+            let key = match level {
+                Smoothing::Off => Key::SmoothOff,
+                Smoothing::Weak => Key::SmoothWeak,
+                Smoothing::Medium => Key::SmoothMedium,
+                Smoothing::Strong => Key::SmoothStrong,
+            };
+            (level, tr(lang, key).to_owned())
+        })
+        .collect();
+    changed |= chooser(ui, tr(lang, Key::DispSmoothing), &mut d.smoothing, &levels);
+    if changed {
+        d.digital_gain_db = gain as f32;
+        d.range_db = range as f32;
+        state.display = d;
+        state.commit_display();
+    }
+}
+
+/// 단면 하나를 그리고, 누르거나 끈 자리의 좌표를 돌려준다.
+///
+/// `extent`는 가로와 세로의 범위[mm]다. `depth_down`이면 세로가 깊이여서 아래로 커진다.
+#[expect(clippy::too_many_arguments)]
+fn plane_view(
+    ui: &mut egui::Ui,
+    title: &str,
+    labels: (&str, &str),
+    texture: egui::TextureId,
+    extent: [(f64, f64); 2],
+    cursor: (f64, f64),
+    depth_down: bool,
+    size: egui::Vec2,
+) -> Option<(f64, f64)> {
+    let [(u0, u1), (v0, v1)] = extent;
+    // 깊이 단면은 세로축을 −깊이로 두어 측정면이 위에 오게 한다
+    let sign = if depth_down { -1.0 } else { 1.0 };
+    let center = PlotPoint::new(0.5 * (u0 + u1), sign * 0.5 * (v0 + v1));
+    let mut image = PlotImage::new(title, texture, center, [(u1 - u0) as f32, (v1 - v0) as f32]);
+    if !depth_down {
+        // 그림의 첫 줄은 Y가 가장 작은 줄이다. 플롯은 위가 큰 값이어서 뒤집는다.
+        image = image.uv(egui::Rect::from_min_max(
+            egui::pos2(0.0, 1.0),
+            egui::pos2(1.0, 0.0),
+        ));
+    }
+    let mut picked = None;
+    ui.vertical(|ui| {
+        ui.strong(title);
+        Plot::new(title)
+            .width(size.x)
+            .height(size.y - ui.spacing().interact_size.y)
+            .data_aspect(1.0)
+            .allow_drag(false)
+            .allow_zoom(false)
+            .allow_scroll(false)
+            .allow_boxed_zoom(false)
+            .allow_double_click_reset(false)
+            .show_x(false)
+            .show_y(false)
+            .x_axis_label(labels.0)
+            .y_axis_label(labels.1)
+            .y_axis_formatter(move |mark, _| {
+                // 0에 음수 부호가 붙지 않게 한다
+                let value = sign * mark.value;
+                format!("{:.0}", if value == 0.0 { 0.0 } else { value })
+            })
+            .show(ui, |plot| {
+                plot.image(image);
+                let line = egui::Color32::from_rgb(90, 170, 255);
+                plot.vline(VLine::new("", cursor.0).color(line));
+                plot.hline(HLine::new("", sign * cursor.1).color(line));
+                let response = plot.response();
+                if response.clicked() || response.dragged() {
+                    picked = plot.pointer_coordinate().map(|p| (p.x, sign * p.y));
+                }
+            });
+    });
+    picked
+}
+
+/// 실시간 화면의 뷰 영역: B, D, C 단면과 연동 커서(UI-05)
+fn live_views(ui: &mut egui::Ui, state: &mut AppState, lang: Lang) {
+    let Some(view) = state.live.volume.clone() else {
+        ui.centered_and_justified(|ui| ui.label(tr(lang, Key::StatusNoVolume)));
+        return;
+    };
+    // 그림이 바뀌었으면 텍스처를 다시 올린다
+    let version = state.live.version;
+    for (index, name) in ["slice-b", "slice-c", "slice-d"].into_iter().enumerate() {
+        let Some(image) = &state.live.images[index] else {
+            continue;
+        };
+        if state.live.textures[index]
+            .as_ref()
+            .is_some_and(|(v, _)| *v == version)
+        {
+            continue;
+        }
+        let pixels =
+            egui::ColorImage::from_rgba_unmultiplied([image.width, image.height], &image.rgba);
+        match &mut state.live.textures[index] {
+            Some((v, handle)) => {
+                handle.set(pixels, egui::TextureOptions::LINEAR);
+                *v = version;
+            }
+            slot => {
+                let handle = ui
+                    .ctx()
+                    .load_texture(name, pixels, egui::TextureOptions::LINEAR);
+                *slot = Some((version, handle));
+            }
+        }
+    }
+    let texture = |index: usize| state.live.textures[index].as_ref().map(|(_, h)| h.id());
+    let (Some(tex_b), Some(tex_c), Some(tex_d)) = (texture(0), texture(1), texture(2)) else {
+        return;
+    };
+
+    let grid = *view.volume.grid();
+    let (min, max) = grid.bounds();
+    let x = (min.x.as_mm(), max.x.as_mm());
+    let y = (min.y.as_mm(), max.y.as_mm());
+    let z = (min.z.as_mm(), max.z.as_mm());
+    let at = state.cursor_position().unwrap_or_default();
+    let (cx, cy, cz) = (at.x.as_mm(), at.y.as_mm(), at.z.as_mm());
+    let axis_x = tr(lang, Key::AxisX);
+    let axis_y = tr(lang, Key::AxisY);
+    let axis_z = tr(lang, Key::AxisDepth);
+
+    let total = ui.available_size();
+    let gap = ui.spacing().item_spacing.x;
+    let widths = [0.40, 0.24, 0.36].map(|share| (total.x - 2.0 * gap) * share);
+    let mut picked: [Option<(f64, f64)>; 3] = [None; 3];
+    ui.horizontal(|ui| {
+        picked[0] = plane_view(
+            ui,
+            tr(lang, Key::ViewB),
+            (axis_x, axis_z),
+            tex_b,
+            [x, z],
+            (cx, cz),
+            true,
+            egui::vec2(widths[0], total.y),
+        );
+        picked[2] = plane_view(
+            ui,
+            tr(lang, Key::ViewD),
+            (axis_y, axis_z),
+            tex_d,
+            [y, z],
+            (cy, cz),
+            true,
+            egui::vec2(widths[1], total.y),
+        );
+        picked[1] = plane_view(
+            ui,
+            tr(lang, Key::ViewC),
+            (axis_x, axis_y),
+            tex_c,
+            [x, y],
+            (cx, cy),
+            false,
+            egui::vec2(widths[2], total.y),
+        );
+    });
+
+    // 한 뷰에서 고른 두 좌표로 커서를 옮긴다. 나머지 한 좌표는 그대로 둔다.
+    let mut target = at;
+    if let Some((u, v)) = picked[0] {
+        (target.x, target.z) = (Meters::from_mm(u), Meters::from_mm(v));
+    }
+    if let Some((u, v)) = picked[1] {
+        (target.x, target.y) = (Meters::from_mm(u), Meters::from_mm(v));
+    }
+    if let Some((u, v)) = picked[2] {
+        (target.y, target.z) = (Meters::from_mm(u), Meters::from_mm(v));
+    }
+    if picked.iter().any(Option::is_some) {
+        let before = state.live.cursor;
+        state.set_cursor(grid.nearest(Position { ..target }));
+        if state.live.cursor != before {
+            // 다른 뷰와 수치 표시줄이 같은 프레임에 바뀌도록 이번 패스를 버리고 다시 그린다
+            ui.ctx().request_discard("단면 커서를 옮겼다");
+        }
     }
 }
 
@@ -568,12 +1048,21 @@ fn radio<T: PartialEq + Copy>(ui: &mut egui::Ui, current: &mut T, options: &[(T,
 
 fn settings(ui: &mut egui::Ui, state: &mut AppState, lang: Lang) {
     section(ui, tr(lang, Key::SetDevice));
-    // 1단계에는 파일 재생뿐이다. 나머지는 자리만 보여 준다.
-    let _ = ui.radio(true, tr(lang, Key::DeviceReplay));
-    ui.add_enabled(
-        false,
-        egui::RadioButton::new(false, tr(lang, Key::DeviceSimulator)),
+    // 파일 재생은 파일을 열면 고른 것이 된다. 시뮬레이터는 고르는 즉시 장치가 된다.
+    let _ = ui.radio(
+        state.device == DeviceKind::Replay,
+        tr(lang, Key::DeviceReplay),
     );
+    for (probe, key) in [
+        (SimProbe::SinglePair, Key::DeviceSimPair),
+        (SimProbe::Linear12, Key::DeviceSimLinear),
+        (SimProbe::Matrix4x8, Key::DeviceSimMatrix),
+    ] {
+        let chosen = state.device == DeviceKind::Simulator(probe);
+        if ui.radio(chosen, tr(lang, key)).clicked() && !chosen {
+            state.send(Command::UseSimulator(probe));
+        }
+    }
     ui.add_enabled(
         false,
         egui::RadioButton::new(false, tr(lang, Key::DeviceReal)),

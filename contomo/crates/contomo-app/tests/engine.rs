@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use contomo_app::engine::{self, Command, EngineHandle, Event, ProcessingParams};
-use contomo_core::{Calibration, Meters, MetersPerSecond, Seconds};
+use contomo_core::{Calibration, CalibrationRecord, Meters, MetersPerSecond, Seconds};
 use contomo_dsp::{Reading, echo_time_for};
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -110,7 +110,9 @@ fn engine_runs_a_whole_session_on_a_line_file() {
     assert_eq!(source, &csv);
     assert_eq!(scans.len(), 8);
     assert_eq!(scans[3].label, "Pk266 Y041 Rot00 X0030");
-    assert!(opened.contains(&Event::Calibrated(Calibration::nominal())));
+    assert!(opened.contains(&Event::Calibrated(CalibrationRecord::bare(
+        Calibration::nominal()
+    ))));
     assert!(
         opened
             .iter()
@@ -196,10 +198,12 @@ fn engine_runs_a_whole_session_on_a_line_file() {
         (0, Meters::from_mm(THICKNESS_MM[0])),
         (7, Meters::from_mm(THICKNESS_MM[7])),
     ]));
-    let calibrated = wait_for(&engine, |e| matches!(e, Event::Readings(_)));
-    let Some(Event::Calibrated(found)) = calibrated.first() else {
+    // 교정을 고치면 교정 기록, 모든 판독, 고른 스캔의 파형이 차례로 온다
+    let calibrated = wait_for(&engine, |e| matches!(e, Event::Trace(_)));
+    let Some(Event::Calibrated(record)) = calibrated.first() else {
         panic!("교정 결과가 오지 않았다: {calibrated:?}");
     };
+    let found = record.calibration;
     assert!(
         (found.velocity().value() - TRUE_VELOCITY).abs() < 5.0,
         "{found:?}"
@@ -208,8 +212,15 @@ fn engine_runs_a_whole_session_on_a_line_file() {
         (found.zero_time().as_micros() - TRUE_ZERO_US).abs() < 0.5,
         "{found:?}"
     );
-    let Some(Event::Readings(readings)) = calibrated.last() else {
-        unreachable!();
+    // 교정 기록에는 구한 자리(고른 스캔의 위치)와 시각이 남는다(CAL-04)
+    assert!(record.recorded_at_unix_s.is_some_and(|t| t > 1_700_000_000));
+    assert!(
+        record
+            .placement
+            .is_some_and(|p| (p.x.as_mm() - 50.0).abs() < 1e-9)
+    );
+    let Some(Event::Readings(readings)) = calibrated.get(1) else {
+        panic!("판독이 오지 않았다: {calibrated:?}");
     };
     for (i, (reading, truth)) in readings.iter().zip(THICKNESS_MM).enumerate() {
         match reading.reading {
@@ -228,14 +239,14 @@ fn engine_runs_a_whole_session_on_a_line_file() {
     )
     .unwrap();
     send(Command::SetCalibration(faster));
-    let recomputed = wait_for(&engine, |e| matches!(e, Event::Readings(_)));
-    let Some(Event::Readings(readings)) = recomputed.last() else {
-        unreachable!();
+    let recomputed = wait_for(&engine, |e| matches!(e, Event::Trace(_)));
+    let Some(Event::Readings(readings)) = recomputed.get(1) else {
+        panic!("판독이 오지 않았다: {recomputed:?}");
     };
     let d = readings[0].reading.thickness().unwrap().as_mm();
     assert!((d - THICKNESS_MM[0] * 1.1).abs() < 2.0, "{d}");
-    send(Command::SetCalibration(*found));
-    wait_for(&engine, |e| matches!(e, Event::Readings(_)));
+    send(Command::SetCalibration(found));
+    wait_for(&engine, |e| matches!(e, Event::Trace(_)));
 
     // --- 처리 조건: 불감대를 에코 뒤로 밀면 그 에코를 찾지 못한다 ---
     send(Command::SetProcessing(ProcessingParams {
@@ -263,13 +274,19 @@ fn engine_runs_a_whole_session_on_a_line_file() {
     let project = contomo_io::open_project(&project_path).unwrap();
     assert_eq!(project.scans.len(), 8);
     assert_eq!(project.scans[5].note, "덕트 위, 다시 잴 것");
-    assert_eq!(project.calibrations, [*found]);
+    assert_eq!(project.calibrations.len(), 1);
+    assert_eq!(project.calibrations[0].calibration, found);
+    assert!(project.calibrations[0].recorded_at_unix_s.is_some());
     assert!(project.scans.iter().all(|s| s.calibration == Some(0)));
 
     // 저장한 프로젝트를 열면 그 교정으로 시작한다
     send(Command::Open(project_path));
     let reopened = wait_for(&engine, |e| matches!(e, Event::Playback { .. }));
-    assert!(reopened.contains(&Event::Calibrated(*found)));
+    assert!(
+        reopened
+            .iter()
+            .any(|e| matches!(e, Event::Calibrated(r) if r.calibration == found))
+    );
     let Some(Event::Loaded { scans, .. }) = reopened.first() else {
         panic!("{reopened:?}");
     };

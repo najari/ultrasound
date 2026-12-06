@@ -34,6 +34,7 @@ egui_plot = "0.39.0"
 glam = "0.34"
 image = { version = "0.25", default-features = false, features = ["png"] }
 pollster = "1.0"
+rayon = "1.12"
 rfd = "0.18"
 rustfft = "6.4"
 serde = { version = "1.0", features = ["derive"] }
@@ -53,3 +54,10 @@ panic = "deny"
 
 [profile.release]
 debug = "line-tables-only"
+
+# 신호처리와 CPU 재구성은 최적화하지 않으면 시험이 너무 느리다
+[profile.dev.package.contomo-dsp]
+opt-level = 3
+
+[profile.dev.package.rustfft]
+opt-level = 3

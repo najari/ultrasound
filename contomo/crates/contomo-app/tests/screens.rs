@@ -6,11 +6,18 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use contomo_app::engine::{Command, Event, ScanSummary, TraceView};
+use contomo_app::engine::{Backend, Command, Event, ScanSummary, TraceView, VolumeView};
 use contomo_app::i18n::Lang;
 use contomo_app::state::{Action, AppState, Density, FontSource, Settings, Tab};
 use contomo_app::{fonts, ui};
-use contomo_core::{Calibration, Hertz, Meters, MetersPerSecond, ScanPlacement, Seconds};
+use contomo_core::{
+    Calibration, CalibrationRecord, Hertz, Meters, MetersPerSecond, ScanPlacement, Seconds,
+};
+use contomo_device::{AcquisitionLimits, AcquisitionParams, Device, SimDevice, SimProbe, SimScene};
+use contomo_dsp::{
+    DirectMute, FrameParams, VolumeThicknessParams, preprocess_frame, reconstruct_cpu,
+    thickness_map,
+};
 use contomo_dsp::{
     PreprocessParams, Preprocessor, Reading, ScanReading, ThicknessParams, Unreadable, candidate,
 };
@@ -90,7 +97,7 @@ fn loaded_state() -> AppState {
         scans,
         half_spacing: Meters::ZERO,
     });
-    state.apply(Event::Calibrated(calibration()));
+    state.apply(Event::Calibrated(CalibrationRecord::bare(calibration())));
 
     let view = trace(0);
     let found = candidate(
@@ -310,6 +317,240 @@ fn dev_02_play_pause_and_restart_buttons_send_commands() {
     );
 }
 
+/// 행렬 어레이 시뮬레이터로 볼륨 하나를 받은 상태
+fn live_state() -> AppState {
+    let mut state = empty_state();
+    let scene = SimScene::default();
+    let truth = Calibration::manual(scene.velocity, scene.zero_time).unwrap();
+    let mut device = SimDevice::new(SimProbe::Matrix4x8, scene);
+    let geometry = device.info().geometry.clone();
+    let raw = device.synthesize().unwrap();
+    let params = FrameParams {
+        band: PreprocessParams::around(Hertz::from_khz(50.0)),
+        direct_mute: Some(DirectMute {
+            velocity: truth.velocity(),
+            zero_time: truth.zero_time(),
+            tail: Seconds::from_micros(50.0),
+            taper: Seconds::from_micros(20.0),
+        }),
+    };
+    let frame = preprocess_frame(&raw, &geometry, &params).unwrap();
+    let grid = contomo_core::VolumeGrid::covering(
+        Meters::from_mm(400.0),
+        Meters::from_mm(200.0),
+        Meters::from_mm(1000.0),
+        Meters::from_mm(10.0),
+    )
+    .unwrap();
+    let volume = reconstruct_cpu(&frame, &geometry, &truth, &grid).unwrap();
+    let map = thickness_map(&volume, &VolumeThicknessParams::default());
+
+    state.apply(Event::Simulating {
+        probe: SimProbe::Matrix4x8,
+        model: "시뮬레이터(행렬 32소자)".to_owned(),
+        n_pairs: 496,
+        limits: AcquisitionLimits::default(),
+        acquisition: AcquisitionParams::default(),
+    });
+    state.apply(Event::Calibrated(CalibrationRecord::bare(truth)));
+    state.apply(Event::Volume(Arc::new(VolumeView {
+        seq: 0,
+        volume,
+        map,
+        calibration: truth,
+        on_gpu: false,
+        preprocess_ms: 30.0,
+        recon_ms: 40.0,
+    })));
+    state.outbox.clear();
+    state
+}
+
+#[test]
+fn ui_05_live_tab_shows_three_slices_and_the_thickness_under_the_cursor() {
+    let state = live_state();
+    assert_eq!(
+        state.tab,
+        Tab::Live,
+        "어레이 장치를 고르면 실시간 화면으로 간다"
+    );
+    // 커서는 영역의 가운데, 저면 깊이에서 시작한다
+    let at = state.cursor_position().unwrap();
+    assert!((at.z.as_mm() - 300.0).abs() <= 10.0, "{}", at.z.as_mm());
+    let reading = state.live_reading().unwrap().thickness().unwrap().as_mm();
+    assert!((reading - 300.0).abs() <= 10.0, "{reading}");
+
+    let mut harness = harness(state);
+    harness.run();
+    for title in ["B-스캔 · X–Z", "C-스캔 · X–Y", "D-스캔 · Y–Z"] {
+        let rect = harness.get_by_label(title).rect();
+        assert!(
+            rect.right() <= WIDTH && rect.bottom() <= HEIGHT,
+            "{title}: {rect:?}"
+        );
+    }
+    // 수치 표시줄에 커서 좌표와 두께가 나온다
+    let unit = contomo_app::state::LengthUnit::Millimeter;
+    let position = format!(
+        "X {} · Y {} · Z {}",
+        unit.format(at.x),
+        unit.format(at.y),
+        unit.format(at.z)
+    );
+    assert!(harness.query_by_label(&position).is_some(), "{position}");
+}
+
+#[test]
+fn ui_05_moving_the_cursor_in_one_view_updates_the_others_in_the_same_frame() {
+    let mut harness = harness(live_state());
+    harness.run();
+    let before = harness.state().live.cursor;
+    let version = harness.state().live.version;
+
+    // B-스캔(X–Z) 안의 한 점을 누른다. 제목 바로 아래가 플롯이다.
+    let title = harness.get_by_label("B-스캔 · X–Z").rect();
+    let point = egui::pos2(title.left() + 90.0, title.bottom() + 260.0);
+    harness.hover_at(point);
+    harness.drag_at(point);
+    harness.drop_at(point);
+    // 한 프레임만 돌린다
+    harness.step();
+
+    let after = harness.state().live.cursor;
+    assert_ne!(after, before, "커서가 옮겨지지 않았다");
+    // B-스캔에서는 X와 깊이가 바뀌고 Y는 그대로다
+    assert_eq!(after[1], before[1]);
+    assert!(after[0] != before[0] || after[2] != before[2]);
+    // 다른 단면의 그림이 다시 만들어졌다
+    assert!(harness.state().live.version > version);
+    // 같은 프레임의 수치 표시줄이 새 좌표를 보여 준다
+    let at = harness.state().cursor_position().unwrap();
+    let unit = contomo_app::state::LengthUnit::Millimeter;
+    let position = format!(
+        "X {} · Y {} · Z {}",
+        unit.format(at.x),
+        unit.format(at.y),
+        unit.format(at.z)
+    );
+    assert!(harness.query_by_label(&position).is_some(), "{position}");
+}
+
+#[test]
+fn ui_06_adjust_panel_has_all_thirteen_items_within_the_screen() {
+    let mut harness = harness(live_state());
+    harness.run();
+    // 설계 문서 7.2절의 항목. 음속은 "음속 자동"과 값 칸으로 이루어진다.
+    for label in [
+        "동작 주파수",
+        "송신 반주기 수",
+        "아날로그 이득",
+        "TGC 기울기",
+        "TGC 지연",
+        "평균 횟수",
+        "깊이 범위",
+        "음속 자동",
+        "필터 대역폭",
+        "표면파 억제",
+        "복셀 크기",
+        "디지털 이득",
+        "색상표",
+        "표시 범위",
+        "영상 평활화",
+    ] {
+        let found: Vec<_> = harness.get_all_by_label(label).collect();
+        assert!(!found.is_empty(), "{label}");
+        for node in found {
+            assert!(node.rect().right() <= WIDTH, "{label}: {:?}", node.rect());
+        }
+    }
+    harness.get_by_label("측정 시작").click();
+    harness.run();
+    assert_eq!(harness.state().outbox, [Action::Engine(Command::Play)]);
+}
+
+#[test]
+fn ui_06_values_stay_inside_the_range_the_device_accepts() {
+    let mut state = live_state();
+    // 장치가 이득을 20–60 dB만 받는다
+    state.limits = AcquisitionLimits {
+        gain_db: (20.0, 60.0),
+        ..AcquisitionLimits::default()
+    };
+    state.acquisition.gain_db = 75.0;
+    state.acquisition.averages = 500;
+    state.commit_acquisition();
+    assert_eq!(state.acquisition.gain_db, 60.0);
+    assert_eq!(state.acquisition.averages, 64);
+    assert_eq!(
+        state.outbox,
+        [Action::Engine(Command::SetAcquisition(state.acquisition))]
+    );
+
+    // 표시 조건은 정해진 범위로 자르고, 명령 없이 그림만 다시 만든다
+    state.outbox.clear();
+    let version = state.live.version;
+    state.display.digital_gain_db = 99.0;
+    state.display.range_db = 5.0;
+    state.commit_display();
+    assert_eq!(
+        (state.display.digital_gain_db, state.display.range_db),
+        (60.0, 10.0)
+    );
+    assert!(state.live.version > version);
+    assert!(state.outbox.is_empty());
+
+    // 저장한 데이터를 열면 실시간이 아니다. 수집 조건은 읽기만 한다.
+    assert!(state.is_live());
+    assert!(!loaded_state().is_live());
+}
+
+#[test]
+fn cal_03_and_prc_06_warnings_show_in_the_status_bar() {
+    let mut state = live_state();
+    state.apply(Event::CalibrationWarning(Some("잔차 4.0 µs".to_owned())));
+    state.apply(Event::Backend(Backend::Cpu));
+    let mut harness = harness(state);
+    harness.run();
+    assert!(
+        harness
+            .query_by_label("자동 교정이 값을 내지 못해 앞의 값을 쓴다: 잔차 4.0 µs")
+            .is_some()
+    );
+    assert!(
+        harness
+            .query_by_label("GPU를 쓸 수 없어 CPU로 격자를 줄여 계산한다")
+            .is_some()
+    );
+    // 경고가 풀리면 사라진다
+    harness.state_mut().apply(Event::CalibrationWarning(None));
+    harness.run();
+    assert!(
+        harness
+            .query_by_label_contains("자동 교정이 값을 내지 못해")
+            .is_none()
+    );
+}
+
+#[test]
+fn dev_01_settings_offer_the_three_simulator_kinds() {
+    let mut state = empty_state();
+    state.tab = Tab::Settings;
+    let mut harness = harness(state);
+    harness.run();
+    harness.get_by_label("시뮬레이터: 행렬 32소자").click();
+    harness.run();
+    harness.get_by_label("시뮬레이터: 탐촉자 한 쌍").click();
+    harness.run();
+    assert_eq!(
+        harness.state().outbox,
+        [
+            Action::Engine(Command::UseSimulator(SimProbe::Matrix4x8)),
+            Action::Engine(Command::UseSimulator(SimProbe::SinglePair)),
+        ]
+    );
+    assert!(harness.query_by_label("시뮬레이터: 선형 12소자").is_some());
+}
+
 /// 파형 화면과 설정 화면을 그림으로 저장한다. 사람이 눈으로 확인하는 용도다.
 ///
 /// ```text
@@ -345,6 +586,25 @@ fn render_screens_to_png() {
         let image = harness.render().unwrap();
         let path = out.join(format!("{name}.png"));
         image.save(&path).unwrap();
+        eprintln!("{}", path.display());
+    }
+
+    {
+        let mut state = live_state();
+        let (font, bytes) = fonts::load();
+        state.font = font;
+        let mut harness = Harness::builder()
+            .with_size([WIDTH, HEIGHT])
+            .wgpu()
+            .with_context_setup(move |ctx| {
+                if let Some(bytes) = bytes {
+                    fonts::install(ctx, bytes);
+                }
+            })
+            .build_ui_state(|ui, state: &mut AppState| ui::draw(ui, state), state);
+        harness.run();
+        let path = out.join("live-ko.png");
+        harness.render().unwrap().save(&path).unwrap();
         eprintln!("{}", path.display());
     }
 

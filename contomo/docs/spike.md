@@ -197,7 +197,7 @@ cargo deny check
 
 `cargo-deny`에서 정한 것은 둘이다.
 
-- PRD NFR-14의 허용 목록에 없는 라이선스가 두 크레이트에서 나왔다. `libloading`의 ISC와 `unicode-ident`의 Unicode-3.0이다. 둘 다 허용적 라이선스이고 eframe과 wgpu가 반드시 끌어온다. 그 두 크레이트에만 예외로 허용했다.
+- PRD NFR-14의 허용 목록에 없는 라이선스가 두 크레이트에서 나왔다. `libloading`의 ISC와 `unicode-ident`의 Unicode-3.0이다. 둘 다 허용적 라이선스이고 eframe과 wgpu가 반드시 끌어온다. 그 두 크레이트에만 예외로 허용했다. (바로잡음: 이 목록은 빠진 것이 있었다. 당시 eframe이 개발용 의존성이어서 검사에 잡히지 않은 크레이트가 여덟 개 더 있다. [1단계 기록](phase1.md) 5절에 적었다.)
 - eframe의 접근성 기능이 Linux에서 끌어오는 `zbus_names`, `zvariant`, `zvariant_derive`에 "관리 종료" 권고(RUSTSEC-2026-0370–0372)가 있다. 취약점이 아니라 zbus 6으로 합쳐졌다는 알림이다. 관리 종료 검사는 우리가 직접 의존하는 크레이트로 한정했다. 취약점 권고는 간접 의존까지 모두 막는다.
 
 ## 9. 설계 문서와 PRD에 반영할 것

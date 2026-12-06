@@ -21,7 +21,7 @@
 
 ## 소프트웨어 개발
 
-[contomo/](contomo/)에서 ConTomo를 개발한다. 지금은 0단계(기술 확인)이며, 측정 결과는 [0단계 기술 확인 기록](contomo/docs/spike.md)에 있다.
+[contomo/](contomo/)에서 ConTomo를 개발한다. 1단계(오프라인 뷰어)까지 만들었다. 저장한 줄 스캔 데이터를 열어 파형을 보고, 교정하고, 두께를 구한다. 단계별 결과는 [0단계 기록](contomo/docs/spike.md)과 [1단계 기록](contomo/docs/phase1.md)에 있다.
 
 ## 두께 산출 알고리즘 검증
 

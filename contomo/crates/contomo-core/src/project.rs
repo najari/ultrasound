@@ -1,0 +1,151 @@
+//! 프로젝트와 스캔(설계 문서 5.1절).
+//!
+//! 원시 파형이 원본이고, 측정값은 교정과 처리 조건으로 언제든 다시 만든다.
+
+use crate::calibration::Calibration;
+use crate::frame::RawFrame;
+use crate::geometry::ProbeGeometry;
+use crate::units::Meters;
+
+/// 프로젝트의 설명 정보
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProjectInfo {
+    pub name: String,
+    /// 구조물
+    pub structure: String,
+    /// 검사자
+    pub inspector: String,
+    pub note: String,
+}
+
+/// 측정면 위에서 탐촉자를 댄 자리
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScanPlacement {
+    pub x: Meters,
+    pub y: Meters,
+    /// 탐촉자의 방향. 측정면의 X축에서 잰 각도다.
+    pub rotation_deg: f32,
+}
+
+/// 한 위치에서의 측정
+#[derive(Clone, Debug, PartialEq)]
+pub struct Scan {
+    pub label: String,
+    pub frame: RawFrame,
+    pub geometry: ProbeGeometry,
+    /// 탐촉자를 댄 자리. 모르면 `None`이다.
+    pub placement: Option<ScanPlacement>,
+    pub note: String,
+    /// 이 스캔이 쓰는 교정. [`Project::calibrations`]의 색인이다.
+    pub calibration: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ProjectError {
+    #[error("스캔 {scan}이 없는 교정 {calibration}을 가리킨다")]
+    DanglingCalibration { scan: usize, calibration: usize },
+    #[error("스캔 {scan}의 프레임은 {frame}쌍인데 배열 기하는 {geometry}쌍이다")]
+    PairCountMismatch {
+        scan: usize,
+        frame: u32,
+        geometry: usize,
+    },
+}
+
+/// 프로젝트
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Project {
+    pub info: ProjectInfo,
+    pub calibrations: Vec<Calibration>,
+    pub scans: Vec<Scan>,
+}
+
+impl Project {
+    /// 스캔과 교정, 배열 기하가 서로 맞는지 확인한다. 저장하기 전과 연 뒤에 부른다.
+    pub fn validate(&self) -> Result<(), ProjectError> {
+        for (index, scan) in self.scans.iter().enumerate() {
+            if let Some(calibration) = scan.calibration
+                && calibration >= self.calibrations.len()
+            {
+                return Err(ProjectError::DanglingCalibration {
+                    scan: index,
+                    calibration,
+                });
+            }
+            let geometry = scan.geometry.pair_count();
+            if scan.frame.n_pairs() as usize != geometry {
+                return Err(ProjectError::PairCountMismatch {
+                    scan: index,
+                    frame: scan.frame.n_pairs(),
+                    geometry,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geometry::WaveMode;
+    use crate::units::{Hertz, MetersPerSecond, Seconds};
+
+    fn scan(calibration: Option<usize>, n_pairs: u32) -> Scan {
+        Scan {
+            label: "시험".to_owned(),
+            frame: RawFrame::new(
+                0,
+                n_pairs,
+                4,
+                Hertz::new(2e6),
+                vec![0; n_pairs as usize * 4],
+            )
+            .unwrap(),
+            geometry: ProbeGeometry::single_pair(
+                Meters::ZERO,
+                WaveMode::Shear,
+                Hertz::from_khz(50.0),
+            ),
+            placement: None,
+            note: String::new(),
+            calibration,
+        }
+    }
+
+    #[test]
+    fn project_validate_catches_dangling_calibration_and_pair_mismatch() {
+        let cal = Calibration::manual(MetersPerSecond::new(2700.0), Seconds::ZERO).unwrap();
+        let good = Project {
+            calibrations: vec![cal],
+            scans: vec![scan(Some(0), 1), scan(None, 1)],
+            ..Project::default()
+        };
+        assert_eq!(good.validate(), Ok(()));
+
+        let dangling = Project {
+            scans: vec![scan(Some(0), 1)],
+            ..Project::default()
+        };
+        assert_eq!(
+            dangling.validate(),
+            Err(ProjectError::DanglingCalibration {
+                scan: 0,
+                calibration: 0
+            })
+        );
+
+        let mismatch = Project {
+            scans: vec![scan(None, 2)],
+            ..Project::default()
+        };
+        assert_eq!(
+            mismatch.validate(),
+            Err(ProjectError::PairCountMismatch {
+                scan: 0,
+                frame: 2,
+                geometry: 1
+            })
+        );
+    }
+}

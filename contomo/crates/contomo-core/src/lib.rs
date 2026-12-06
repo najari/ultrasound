@@ -1,5 +1,15 @@
-//! 자료형과 단위. 입출력이 없고 다른 크레이트에 의존하지 않는다.
-//!
-//! 0단계에서는 워크스페이스 구성만 한다. 내용은 1단계부터 채운다.
+//! 자료형과 단위. 입출력이 없고 다른 워크스페이스 크레이트에 의존하지 않는다.
 
 #![forbid(unsafe_code)]
+
+pub mod calibration;
+pub mod frame;
+pub mod geometry;
+pub mod project;
+pub mod units;
+
+pub use calibration::{Calibration, CalibrationError, CalibrationMethod, ThicknessReference};
+pub use frame::{FrameError, RawFrame};
+pub use geometry::{Element, Pair, PairSet, Position, ProbeGeometry, WaveMode};
+pub use project::{Project, ProjectError, ProjectInfo, Scan, ScanPlacement};
+pub use units::{Hertz, Meters, MetersPerSecond, Seconds};

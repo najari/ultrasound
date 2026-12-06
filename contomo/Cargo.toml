@@ -10,24 +10,38 @@ publish = false
 
 # 버전 규칙은 PRD 7.1절을 따른다. wgpu는 egui-wgpu 0.38이 요구하는 30.x에 맞춘다.
 [workspace.dependencies]
+contomo-core = { path = "crates/contomo-core" }
+contomo-device = { path = "crates/contomo-device" }
+contomo-dsp = { path = "crates/contomo-dsp" }
+contomo-io = { path = "crates/contomo-io" }
 contomo-recon = { path = "crates/contomo-recon" }
 contomo-render = { path = "crates/contomo-render" }
 
 bytemuck = { version = "1.25", features = ["derive"] }
+clap = { version = "4.6", features = ["derive"] }
 crossbeam-channel = "0.5"
 eframe = { version = "0.38.0", default-features = false, features = [
     "accesskit",
     "clipboard",
     "default_fonts",
+    "persistence",
     "wayland",
     "wgpu",
     "x11",
 ] }
+egui_kittest = { version = "0.38.0", default-features = false, features = ["wgpu"] }
 egui_plot = "0.39.0"
 glam = "0.34"
 image = { version = "0.25", default-features = false, features = ["png"] }
 pollster = "1.0"
+rfd = "0.18"
+rustfft = "6.4"
+serde = { version = "1.0", features = ["derive"] }
+# float_roundtrip: 실수를 쓴 값 그대로 다시 읽는다. 없으면 마지막 자리가 달라질 수 있다
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
+thiserror = "2.0"
 wgpu = "30"
+zip = { version = "9.9", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

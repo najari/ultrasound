@@ -31,11 +31,23 @@ allow = [
 ]
 # 목록에는 있으나 지금 의존 크레이트에 없는 라이선스는 경고하지 않는다
 unused-allowed-license = "allow"
-# NFR-14의 목록에 없는 라이선스. eframe과 wgpu가 반드시 끌어오는 크레이트 둘에만 허용한다.
-# 둘 다 허용적 라이선스이며, PRD NFR-14에 추가해야 한다(docs/spike.md).
+# NFR-14의 목록에 없는 라이선스. eframe, egui, wgpu가 반드시 끌어오는 크레이트에만 허용한다.
+# 모두 허용적 라이선스이며, PRD NFR-14에 추가해야 한다(docs/phase1.md).
 exceptions = [
+    # 동적 라이브러리 읽기(wgpu, winit)
     { allow = ["ISC"], crate = "libloading" },
+    # 유니코드 표에서 만든 데이터(naga, epaint, 글자 모양 처리)
     { allow = ["Unicode-3.0"], crate = "unicode-ident" },
+    { allow = ["Unicode-3.0"], crate = "unicode-properties" },
+    { allow = ["Unicode-3.0"], crate = "yoke" },
+    { allow = ["Unicode-3.0"], crate = "yoke-derive" },
+    { allow = ["Unicode-3.0"], crate = "zerofrom" },
+    { allow = ["Unicode-3.0"], crate = "zerofrom-derive" },
+    # Windows 클립보드(eframe의 clipboard 기능)
+    { allow = ["BSL-1.0"], crate = "clipboard-win" },
+    { allow = ["BSL-1.0"], crate = "error-code" },
+    # egui에 든 기본 글꼴. 코드가 아니라 글꼴의 라이선스다.
+    { allow = ["OFL-1.1", "Ubuntu-font-1.0"], crate = "epaint_default_fonts" },
 ]
 
 # 워크스페이스의 크레이트는 배포하지 않으며(publish = false), 라이선스는 PRD 10절의 미결 사항이다.

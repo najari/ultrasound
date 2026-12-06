@@ -7,7 +7,12 @@
 
 ## 지금 상태
 
-0단계(기술 확인)를 진행하고 있다. 워크스페이스와 확인용 프로그램 두 개가 있고, 제품 기능은 아직 없다. 측정 결과와 남은 일은 [0단계 기술 확인 기록](docs/spike.md)에 있다.
+1단계(오프라인 뷰어)까지 만들었다. 저장한 줄 스캔 데이터를 열어 파형을 보고, 교정하고, 두께를 구하고, 프로젝트 파일로 저장한다. 실제 장치 연결, 재구성 영상, 맵, 3D 뷰는 아직 없다.
+
+| 단계 | 기록 | 관문 |
+| --- | --- | --- |
+| 0단계 기술 확인 | [docs/spike.md](docs/spike.md) | 열려 있다. 기준 장비 측정과 사람이 할 확인이 남았다 |
+| 1단계 오프라인 뷰어 | [docs/phase1.md](docs/phase1.md) | AT-01, AT-02 통과. 다 채우지 못한 요구사항 둘이 있다 |
 
 ## 빌드와 검사
 
@@ -20,17 +25,37 @@ cargo test --workspace
 cargo deny check
 ```
 
-## 확인용 프로그램
+## 화면 프로그램
 
 ```text
-cargo run --release -p contomo-app --example spike_bench
-cargo run --release -p contomo-app --example spike_window
+cargo run --release -p contomo-app -- [열 파일]
 ```
 
-- `spike_bench`: 창 없이 GPU 기능과 재구성 시간, 3D 표시 시간을 재서 Markdown 표로 출력한다.
-- `spike_window`: 재구성한 볼륨을 3D 뷰와 단면으로 보여 주고, 한글 입력과 터치 조작을 확인하는 칸을 둔다.
+ConTomo 프로젝트(`.contomo`)와 BAM Pk266 줄 스캔(`.csv`, `.npy`)을 연다. 파일은 설정 화면에서도 열 수 있다.
 
-환경 변수는 [기록 문서의 2절](docs/spike.md#2-측정-환경과-실행-방법)에 있다.
+## 명령줄 도구
+
+```text
+cargo run --release -p contomo-cli -- regress pk266 --data ../data/bam-pk266
+cargo run --release -p contomo-cli -- import pk266 <CSV 파일들> -o <프로젝트.contomo>
+cargo run --release -p contomo-cli -- thickness <프로젝트.contomo> --velocity 2757 --zero-time-us 29.2
+```
+
+- `regress pk266`: 공개 데이터 회귀 시험(AT-01). 통과하면 종료 코드 0, 실패하면 1이다. 데이터는 저장소 루트에서 `python -I validation/fetch_bam_pk266.py data/bam-pk266`으로 받는다(약 158 MB).
+- `import pk266`: Pk266의 CSV를 프로젝트 파일로 만든다.
+- `thickness`: 프로젝트의 모든 스캔에서 두께를 구해 CSV로 낸다. 믿기 어려운 값은 숫자 대신 이유를 적는다.
+
+## 도구(Python)
+
+NumPy와 SciPy가 필요하다.
+
+```text
+python -I tools/make_reference_vectors.py testdata/prc01_reference.json
+python -I tools/check_project_numpy.py <프로젝트.contomo> [<원본 CSV>]
+```
+
+- `make_reference_vectors.py`: 전처리(PRC-01)의 기준 벡터를 SciPy로 만든다.
+- `check_project_numpy.py`: 프로젝트 파일이 `numpy.load`로 열리는지 확인한다(AT-02).
 
 ## 구조
 
@@ -39,16 +64,25 @@ contomo/
 ├─ Cargo.toml            워크스페이스와 의존 버전
 ├─ deny.toml             cargo-deny 설정
 ├─ crates/
-│  ├─ contomo-core/      자료형과 단위
-│  ├─ contomo-dsp/       신호처리, 교정, 두께
-│  ├─ contomo-recon/     GPU 재구성
-│  ├─ contomo-render/    단면과 3D 렌더링
-│  ├─ contomo-device/    장치, 프로토콜, 시뮬레이터
-│  ├─ contomo-io/        파일, 가져오기, 내보내기, 보고서
+│  ├─ contomo-core/      단위, 배열 기하, 프레임, 교정, 프로젝트 자료형
+│  ├─ contomo-dsp/       전처리, 에코 검출, 두께와 신뢰도, 두 두께 교정
+│  ├─ contomo-recon/     GPU 재구성(0단계 확인용 코드만 있다)
+│  ├─ contomo-render/    단면과 3D 렌더링(0단계 확인용 코드만 있다)
+│  ├─ contomo-device/    장치 추상화, 파일 재생
+│  ├─ contomo-io/        프로젝트 파일, 줄 스캔 가져오기
 │  ├─ contomo-app/       화면
 │  └─ contomo-cli/       명령줄 도구
-├─ assets/fonts/         넣을 한글 글꼴(아직 없음)
-└─ docs/                 측정 기록, 이후 프로토콜과 파일 형식 명세
+├─ assets/
+│  ├─ i18n/              한국어와 영어 문자열
+│  └─ fonts/             넣을 한글 글꼴(아직 없음)
+├─ testdata/             작은 기준 벡터
+├─ tools/                기준 벡터 생성, 프로젝트 파일 확인(Python)
+└─ docs/                 단계별 기록, 파일 형식 명세, 프로토콜 명세 초안
 ```
 
-`contomo-recon`과 `contomo-render`의 `spike` 모듈은 0단계 확인용이다. 해당 요구사항을 구현하는 단계에서 지운다.
+## 문서
+
+- [파일 형식 명세](docs/file-format.md): 프로젝트 파일 형식 버전 1
+- [프로토콜 명세 초안](docs/protocol.md): 장치 통신. 합의 전이며 구현이 없다
+
+`contomo-recon`과 `contomo-render`의 `spike` 모듈, `contomo-app`의 예제 `spike_bench`와 `spike_window`는 0단계 확인용이다. 해당 요구사항을 구현하는 단계에서 지운다.

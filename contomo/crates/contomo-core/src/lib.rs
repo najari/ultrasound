@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod annotation;
 pub mod calibration;
 pub mod frame;
 pub mod geometry;
@@ -10,6 +11,7 @@ pub mod project;
 pub mod units;
 pub mod volume;
 
+pub use annotation::{Annotation, AnnotationKind, AnnotationShape, AnnotationTarget};
 pub use calibration::{Calibration, CalibrationError, CalibrationMethod, ThicknessReference};
 pub use frame::{AnalyticFrame, FrameError, RawFrame};
 pub use geometry::{Element, Pair, PairSet, Position, ProbeGeometry, WaveMode};

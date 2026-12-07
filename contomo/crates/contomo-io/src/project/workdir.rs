@@ -296,6 +296,8 @@ pub fn recover_work(root: &Path) -> Result<Recovered, ProjectFileError> {
         calibrations,
         scans,
         maps,
+        // 주석은 연 프로젝트에만 붙는다. 작업 폴더에는 없다.
+        annotations: Vec::new(),
     };
     project.validate().map_err(|e| invalid(MANIFEST, e))?;
     Ok(Recovered {

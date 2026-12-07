@@ -33,6 +33,17 @@ egui_kittest = { version = "0.38.0", default-features = false, features = ["wgpu
 egui_plot = "0.39.0"
 glam = "0.34"
 image = { version = "0.25", default-features = false, features = ["png"] }
+# 시험에서만 쓴다. 만든 PDF를 다시 읽어 글, 그림, 글꼴이 들어갔는지 본다
+lopdf = { version = "0.48", default-features = false }
+# PDF 스트림 압축. flate2가 이미 끌어오는 판이다
+miniz_oxide = "0.9"
+pdf-writer = "0.15"
+# 글꼴의 글자 표와 너비를 읽는다. epaint가 끌어오는 판에 맞춘다
+skrifa = { version = "0.49", default-features = false, features = ["std"] }
+# 글꼴에서 쓴 글자만 골라낸다. 기본 기능(가변 글꼴)은 skrifa를 한 벌 더 끌어오므로 끈다
+subsetter = { version = "0.2.6", default-features = false }
+# 직렬 포트(DEV-05). Linux에서 libudev를 요구하지 않는다
+serial2 = "0.2.39"
 pollster = "1.0"
 fs4 = { version = "1.1", default-features = false, features = ["sync"] }
 postcard = { version = "1", default-features = false, features = ["alloc"] }

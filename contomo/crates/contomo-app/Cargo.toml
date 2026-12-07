@@ -27,6 +27,7 @@ serde_json.workspace = true
 
 # 0단계 확인용 예제(spike_bench, spike_window)와 화면 시험이 쓴다
 [dev-dependencies]
+lopdf.workspace = true
 egui_kittest.workspace = true
 glam.workspace = true
 pollster.workspace = true

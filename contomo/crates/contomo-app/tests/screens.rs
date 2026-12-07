@@ -218,6 +218,9 @@ fn ui_03_language_and_density_apply_without_restart() {
     let tall = harness.get_by_label("설정").rect().height();
     assert!(tall >= 44.0, "{tall}");
 
+    // 설정 화면은 길어서 스크롤한다. 누를 단추가 보이게 한 뒤 누른다.
+    harness.get_by_label("English").scroll_to_me();
+    harness.run();
     harness.get_by_label("English").click();
     harness.run();
     assert_eq!(harness.state().settings.lang, Lang::En);
@@ -225,6 +228,8 @@ fn ui_03_language_and_density_apply_without_restart() {
     assert!(harness.query_by_label("파형").is_none());
     assert!(harness.query_by_label("Display density").is_some());
 
+    harness.get_by_label("Office (compact)").scroll_to_me();
+    harness.run();
     harness.get_by_label("Office (compact)").click();
     harness.run();
     assert_eq!(harness.state().settings.density, Density::Office);
@@ -811,7 +816,7 @@ fn dev_04_settings_connect_to_a_tcp_device() {
     state.address_input = " 192.168.0.20:7340 ".to_owned();
     let mut harness = harness(state);
     harness.run();
-    assert!(harness.query_by_label("TCP 장치").is_some());
+    assert!(harness.query_by_label("TCP·직렬 장치").is_some());
     harness.get_by_label("연결").click();
     harness.run();
     assert_eq!(
@@ -1212,4 +1217,668 @@ fn ui_10_two_fingers_zoom_and_move_the_3d_view() {
     ));
     harness.run();
     assert!(!harness.state().view3d.interacting);
+}
+
+/// 분석 화면. 시뮬레이터의 볼륨 하나를 본다.
+fn analysis_state() -> AppState {
+    let mut state = live_state();
+    state.tab = Tab::Analysis;
+    state.outbox.clear();
+    state
+}
+
+/// B-스캔(X–Z) 안의 한 점을 누른다. 제목 바로 아래가 플롯이다.
+fn click_in_b(harness: &mut Harness<'static, AppState>, dx: f32, dy: f32) {
+    let title = harness.get_by_label("B-스캔 · X–Z").rect();
+    let point = egui::pos2(title.left() + dx, title.bottom() + dy);
+    // 누름과 뗌을 다른 프레임에 넣는다. 한 프레임에 넣으면 누른 것으로 치지 않는다.
+    harness.hover_at(point);
+    harness.step();
+    harness.drag_at(point);
+    harness.step();
+    harness.drop_at(point);
+    harness.run();
+}
+
+fn added(state: &AppState) -> Vec<contomo_core::Annotation> {
+    state
+        .outbox
+        .iter()
+        .filter_map(|action| match action {
+            Action::Engine(Command::AddAnnotation(note)) => Some((**note).clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn ui_09_reading_tools_place_annotations_on_the_slices() {
+    use contomo_app::state::Tool;
+    use contomo_core::{AnnotationKind, AnnotationShape, AnnotationTarget};
+    let mut harness = harness(analysis_state());
+    harness.run();
+    for label in ["판독 도구", "주석", "보고서", "자동 교정"] {
+        assert!(
+            harness.query_all_by_label(label).next().is_some(),
+            "{label}"
+        );
+    }
+    assert!(
+        harness
+            .query_by_label("주석이 없다. 판독 도구를 고르고 단면을 누른다")
+            .is_some()
+    );
+
+    // 커서 도구로 누르면 커서만 옮겨진다
+    let before = harness.state().analysis.cursor;
+    click_in_b(&mut harness, 90.0, 260.0);
+    assert_ne!(harness.state().analysis.cursor, before);
+    assert!(added(harness.state()).is_empty());
+
+    // 점 도구: 한 번 누르면 주석 하나. 둘레의 가장 큰 값에 맞춘다.
+    harness.get_by_label("점").click();
+    harness.run();
+    assert_eq!(harness.state().analysis.tool, Tool::Point);
+    // 점 반사체(X 60 mm, 깊이 150 mm) 가까이를 누른다
+    let grid = *harness.state().live.volume.as_ref().unwrap().volume.grid();
+    click_in_b(&mut harness, 90.0, 260.0);
+    let notes = added(harness.state());
+    assert_eq!(notes.len(), 1);
+    let AnnotationShape::Point(at) = &notes[0].shape else {
+        panic!("점이 아니다: {:?}", notes[0].shape);
+    };
+    // 복셀 중심에 맞춰져 있다
+    let voxel = grid.nearest(*at);
+    assert_eq!(grid.position(voxel[0], voxel[1], voxel[2]), *at);
+    assert_eq!(notes[0].target, AnnotationTarget::Scan(0));
+    assert_eq!(notes[0].kind, AnnotationKind::Other);
+    assert_eq!(notes[0].placed_with, harness.state().calibration);
+
+    // 엔진이 주석 목록을 돌려주면 목록과 수치 표시줄에 나온다
+    harness.state_mut().outbox.clear();
+    harness.state_mut().apply(Event::Annotations(notes.clone()));
+    harness.run();
+    assert!(harness.query_by_label_contains("#1 기타 · X").is_some());
+
+    // 거리 도구: 두 번 눌러야 주석이 된다
+    harness.get_by_label("거리").click();
+    harness.run();
+    click_in_b(&mut harness, 100.0, 200.0);
+    assert!(added(harness.state()).is_empty());
+    assert_eq!(harness.state().analysis.pending.len(), 1);
+    assert!(harness.query_by_label("찍은 점").is_some());
+    click_in_b(&mut harness, 160.0, 320.0);
+    let notes2 = added(harness.state());
+    assert_eq!(notes2.len(), 1);
+    assert!(matches!(notes2[0].shape, AnnotationShape::Distance(..)));
+    assert!(notes2[0].shape.length().unwrap().as_mm() > 10.0);
+    assert!(harness.state().analysis.pending.is_empty());
+
+    // 상자 도구도 두 번
+    harness.state_mut().outbox.clear();
+    harness.get_by_label("상자").click();
+    harness.run();
+    click_in_b(&mut harness, 100.0, 200.0);
+    click_in_b(&mut harness, 160.0, 320.0);
+    assert!(matches!(
+        added(harness.state())[0].shape,
+        AnnotationShape::Box { .. }
+    ));
+
+    // 곡선 도구: 점을 모으다가 끝내기를 눌러야 주석이 된다. 도구를 바꾸면 모으던 점은 버린다.
+    harness.state_mut().outbox.clear();
+    harness.get_by_label("곡선").click();
+    harness.run();
+    for (dx, dy) in [(100.0, 200.0), (140.0, 240.0), (180.0, 220.0)] {
+        click_in_b(&mut harness, dx, dy);
+    }
+    assert!(added(harness.state()).is_empty());
+    assert_eq!(harness.state().analysis.pending.len(), 3);
+    harness.get_by_label("곡선 끝내기").click();
+    harness.run();
+    let curve = added(harness.state());
+    assert!(matches!(&curve[0].shape, AnnotationShape::Curve(points) if points.len() == 3));
+    click_in_b(&mut harness, 100.0, 200.0);
+    harness.get_by_label("커서").click();
+    harness.run();
+    assert!(harness.state().analysis.pending.is_empty());
+}
+
+#[test]
+fn ui_09_annotations_are_listed_edited_and_flagged_after_recalibration() {
+    use contomo_core::{Annotation, AnnotationKind, AnnotationShape, AnnotationTarget, Position};
+    let mut harness = harness(analysis_state());
+    let calibration = harness.state().calibration;
+    let note = |kind, x_mm: f64, target| Annotation {
+        kind,
+        shape: AnnotationShape::Point(Position {
+            x: Meters::from_mm(x_mm),
+            y: Meters::from_mm(2.5),
+            z: Meters::from_mm(152.5),
+        }),
+        note: "피복 150".to_owned(),
+        target,
+        placed_with: calibration,
+    };
+    harness.state_mut().apply(Event::Annotations(vec![
+        note(AnnotationKind::Rebar, 62.5, AnnotationTarget::Scan(0)),
+        // 다른 스캔에 붙은 주석은 이 화면에 나오지 않는다
+        note(AnnotationKind::Duct, -80.0, AnnotationTarget::Scan(3)),
+    ]));
+    harness.run();
+    assert!(
+        harness
+            .query_by_label_contains("#1 철근 · X 62.5 mm")
+            .is_some()
+    );
+    assert!(harness.query_by_label_contains("#2 덕트").is_none());
+    assert!(
+        harness
+            .query_by_label("교정이 바뀌어 깊이가 달라졌다")
+            .is_none()
+    );
+
+    // 목록에서 고르면 커서가 그 주석으로 가고, 종류와 메모를 고칠 수 있다
+    harness.get_by_label_contains("#1 철근").click();
+    harness.run();
+    assert_eq!(harness.state().analysis.selected, Some(0));
+    assert_eq!(harness.state().analysis.note, "피복 150");
+    let at = harness.state().analysis_cursor().unwrap();
+    assert!((at.x.as_mm() - 62.5).abs() < 2.6 && (at.z.as_mm() - 152.5).abs() < 2.6);
+    assert!(harness.query_all_by_label("주석 메모").next().is_some());
+    harness.get_by_label("주석 지우기").click();
+    harness.run();
+    assert_eq!(
+        harness.state().outbox.last(),
+        Some(&Action::Engine(Command::DeleteAnnotation(0)))
+    );
+
+    // 음속을 다시 교정하면 그 주석에 표시가 붙고 깊이가 달라진다
+    let faster = Calibration::manual(
+        MetersPerSecond::new(calibration.velocity().value() * 1.1),
+        calibration.zero_time(),
+    )
+    .unwrap();
+    harness.state_mut().calibration = faster;
+    harness.run();
+    assert!(
+        harness
+            .query_by_label("교정이 바뀌어 깊이가 달라졌다")
+            .is_some()
+    );
+    assert!(harness.query_by_label_contains("깊이 167.").is_some());
+}
+
+#[test]
+fn rpt_01_a_captured_view_carries_its_conditions_and_cursor() {
+    use contomo_app::state::Figure;
+    let mut harness = harness(analysis_state());
+    harness.run();
+    harness.get_by_label("B 담기").click();
+    harness.run();
+    let Some(Action::Capture(request)) = harness.state().outbox.last().cloned() else {
+        panic!("그림을 담으라는 청이 없다");
+    };
+    // 뷰가 그려진 자리와 그 순간의 조건이 들어 있다
+    assert!(request.rect.width() > 100.0 && request.rect.height() > 300.0);
+    assert!(request.title.contains("B-스캔"));
+    let names: Vec<&str> = request
+        .conditions
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    for name in [
+        "데이터",
+        "음속",
+        "영점 시간",
+        "교정 방법",
+        "필터 대역폭",
+        "복셀 크기",
+        "표시 범위",
+        "커서",
+        "진폭",
+    ] {
+        assert!(names.contains(&name), "{name}: {names:?}");
+    }
+    let velocity = &request
+        .conditions
+        .iter()
+        .find(|(n, _)| n == "음속")
+        .unwrap()
+        .1;
+    assert!(velocity.ends_with("m/s"), "{velocity}");
+    let cursor = &request
+        .conditions
+        .iter()
+        .find(|(n, _)| n == "커서")
+        .unwrap()
+        .1;
+    assert!(
+        cursor.starts_with("X ") && cursor.contains("깊이"),
+        "{cursor}"
+    );
+
+    // 앱은 창의 화면에서 그 자리를 오려 그림으로 만든다
+    let mut screen = egui::ColorImage::filled([1280, 800], egui::Color32::BLACK);
+    let inside = (
+        request.rect.center().x as usize,
+        request.rect.center().y as usize,
+    );
+    screen[inside] = egui::Color32::from_rgb(200, 100, 50);
+    let figure = Figure::from_screen(&screen, 1.0, (*request).clone()).unwrap();
+    assert_eq!(figure.image.width, request.rect.width().round() as usize);
+    assert_eq!(figure.image.height, request.rect.height().round() as usize);
+    assert_eq!(
+        figure.image.rgba.len(),
+        figure.image.width * figure.image.height * 4
+    );
+    let (fx, fy) = (
+        inside.0 - request.rect.min.x.round() as usize,
+        inside.1 - request.rect.min.y.round() as usize,
+    );
+    let at = (fy * figure.image.width + fx) * 4;
+    assert_eq!(&figure.image.rgba[at..at + 4], &[200, 100, 50, 255]);
+    assert_eq!(figure.conditions, request.conditions);
+    // 화면 밖의 자리는 그림이 되지 않는다
+    let mut outside = (*request).clone();
+    outside.rect = egui::Rect::from_min_size(egui::pos2(5000.0, 5000.0), egui::vec2(10.0, 10.0));
+    assert!(Figure::from_screen(&screen, 1.0, outside).is_none());
+
+    // 담은 그림의 순서를 바꾸고 지운다
+    let mut second = figure.clone();
+    second.title = "둘째 그림".to_owned();
+    harness.state_mut().figures = vec![figure, second];
+    harness.state_mut().outbox.clear();
+    harness.run();
+    assert!(harness.query_all_by_label("2").next().is_some());
+    harness.get_all_by_label("아래로").next().unwrap().click();
+    harness.run();
+    assert_eq!(harness.state().figures[0].title, "둘째 그림");
+    harness
+        .get_all_by_label("그림 지우기")
+        .next()
+        .unwrap()
+        .click();
+    harness.run();
+    assert_eq!(harness.state().figures.len(), 1);
+    assert!(harness.state().figures[0].title.contains("B-스캔"));
+}
+
+#[test]
+fn dev_07_a_weak_element_shows_in_the_array_diagram_and_the_status_bar() {
+    use contomo_app::engine::ElementStatus;
+    use contomo_dsp::ElementLevels;
+    let mut harness = harness(live_state());
+    harness.run();
+    // 상태를 받기 전에는 구획이 없다
+    assert!(harness.query_by_label("장치 상태").is_none());
+
+    // 4 × 8 배열에서 소자 6번(번호 5)이 약하다
+    let positions = (0..32)
+        .map(|i| {
+            (
+                Meters::from_mm(30.0 * f64::from(i % 8) - 105.0),
+                Meters::from_mm(30.0 * f64::from(i / 8) - 45.0),
+            )
+        })
+        .collect();
+    let mut level_db = vec![0.0f32; 32];
+    level_db[5] = -31.0;
+    let weak = level_db.iter().map(|&v| v < -12.0).collect();
+    let status = ElementStatus {
+        positions,
+        levels: ElementLevels { level_db, weak },
+    };
+    harness
+        .state_mut()
+        .apply(Event::Elements(Arc::new(status.clone())));
+    harness
+        .state_mut()
+        .apply(Event::Health(contomo_device::Health {
+            battery_percent: Some(87.0),
+            temperature_c: Some(31.0),
+        }));
+    harness.run();
+    assert!(harness.query_by_label("장치 상태").is_some());
+    assert!(harness.query_by_label("87 %").is_some());
+    assert!(harness.query_by_label("31 °C").is_some());
+    // 배열 그림이 조정 패널 안에 있다
+    let diagram = harness.get_by_label("배열 그림").rect();
+    assert!(
+        diagram.width() > 100.0 && diagram.right() <= WIDTH,
+        "{diagram:?}"
+    );
+    // 약한 소자의 번호(1부터)가 조정 패널과 상태줄에 나온다
+    let warning = "신호가 약한 소자: 6. 그 소자의 접촉을 확인한다";
+    assert_eq!(harness.query_all_by_label(warning).count(), 2);
+
+    // 고른 배열에서는 경고가 없다
+    let mut even = status;
+    even.levels.level_db[5] = 0.0;
+    even.levels.weak[5] = false;
+    harness.state_mut().apply(Event::Elements(Arc::new(even)));
+    harness.run();
+    assert!(harness.query_by_label(warning).is_none());
+    assert!(harness.query_by_label("소자들의 신호가 고르다").is_some());
+}
+
+/// PDF에서 뽑은 글에서 빈칸과 줄바꿈을 지운다. 줄이 바뀐 자리와 상관없이 찾기 위해서다.
+fn squeeze(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+#[test]
+fn rpt_02_the_report_carries_project_calibrations_annotations_figures_and_thickness() {
+    use contomo_app::engine::ProjectDetails;
+    use contomo_app::state::Figure;
+    use contomo_core::{
+        Annotation, AnnotationKind, AnnotationShape, AnnotationTarget, CalibrationMethod, Position,
+        ProjectInfo,
+    };
+    let mut state = analysis_state();
+    let calibration = state.calibration;
+    // 저장한 프로젝트를 연 것처럼 정보와 교정 기록을 준다. 교정 둘, 스캔 셋.
+    let surface = Calibration::new(
+        calibration.velocity(),
+        calibration.zero_time(),
+        CalibrationMethod::SurfaceWave {
+            residual: Seconds::from_micros(0.12),
+            pairs_used: 294,
+        },
+    )
+    .unwrap();
+    state.apply(Event::Details(Arc::new(ProjectDetails {
+        info: ProjectInfo {
+            name: "교각 3".to_owned(),
+            structure: "○○교 3번 교각 북면".to_owned(),
+            inspector: "검사자 갑".to_owned(),
+            note: "우천 뒤 이틀".to_owned(),
+        },
+        calibrations: vec![
+            CalibrationRecord {
+                calibration: surface,
+                placement: None,
+                recorded_at_unix_s: Some(1_796_651_100),
+            },
+            CalibrationRecord::bare(Calibration::nominal()),
+        ],
+        scans: vec![
+            ("측정 0001".to_owned(), Some(0)),
+            ("측정 0002".to_owned(), Some(0)),
+            ("측정 0003".to_owned(), Some(1)),
+        ],
+        device: None,
+    })));
+    assert_eq!(state.info_input.name, "교각 3");
+    let point = Position {
+        x: Meters::from_mm(62.5),
+        y: Meters::from_mm(2.5),
+        z: Meters::from_mm(152.5),
+    };
+    state.apply(Event::Annotations(vec![
+        Annotation {
+            kind: AnnotationKind::Rebar,
+            shape: AnnotationShape::Point(point),
+            note: "피복 150 mm".to_owned(),
+            target: AnnotationTarget::Scan(0),
+            placed_with: calibration,
+        },
+        Annotation {
+            kind: AnnotationKind::Duct,
+            shape: AnnotationShape::Distance(
+                point,
+                Position {
+                    x: Meters::from_mm(92.5),
+                    ..point
+                },
+            ),
+            note: String::new(),
+            target: AnnotationTarget::Scan(2),
+            placed_with: calibration,
+        },
+    ]));
+    state.figures.push(Figure {
+        title: "B-스캔 · 측정 0001".to_owned(),
+        description: "철근 아래 공극 의심".to_owned(),
+        conditions: vec![("음속".to_owned(), "2700 m/s".to_owned())],
+        image: contomo_app::slices::SliceImage {
+            width: 40,
+            height: 30,
+            rgba: [200, 120, 40, 255].repeat(40 * 30),
+        },
+    });
+
+    let report = ui::document(&state, Lang::Ko, 1_796_651_100);
+    assert!(report.title.contains("교각 3"));
+    let info: Vec<(&str, &str)> = report
+        .info
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    for wanted in [
+        ("구조물", "○○교 3번 교각 북면"),
+        ("검사자", "검사자 갑"),
+        ("작성일", "2026-12-07"),
+        ("비고", "우천 뒤 이틀"),
+    ] {
+        assert!(info.contains(&wanted), "{wanted:?}: {info:?}");
+    }
+    assert!(
+        info.iter()
+            .any(|(name, value)| *name == "프로그램" && value.starts_with("ConTomo "))
+    );
+
+    // 교정 기록: 방법과 잔차, 시각, 그 교정을 쓰는 스캔
+    let calibrations = &report.tables[0];
+    assert_eq!(calibrations.title, "교정 기록");
+    assert_eq!(calibrations.rows.len(), 2);
+    let first = calibrations.rows[0].join(" | ");
+    assert!(first.contains("자동(표면파) · 잔차 0.12 µs"), "{first}");
+    assert!(first.contains("2026-12-07 13:45 UTC"), "{first}");
+    assert!(first.ends_with("측정 0001, 측정 0002"), "{first}");
+    assert!(calibrations.rows[1].join(" | ").ends_with("측정 0003"));
+
+    // 주석 표: 보고 있는 스캔의 주석은 진폭까지, 다른 스캔의 주석은 모양에서 구한 값
+    let notes = &report.tables[1];
+    assert_eq!(notes.rows.len(), 2);
+    let rebar = notes.rows[0].join(" | ");
+    assert!(
+        rebar.contains("철근") && rebar.contains("측정 0001"),
+        "{rebar}"
+    );
+    assert!(
+        rebar.contains("dB") && rebar.contains("피복 150 mm"),
+        "{rebar}"
+    );
+    let duct = notes.rows[1].join(" | ");
+    assert!(
+        duct.contains("덕트") && duct.contains("측정 0003") && duct.contains("길이 30.0 mm"),
+        "{duct}"
+    );
+
+    // 담은 그림 다음에 두께 지도가 온다
+    assert_eq!(report.figures.len(), 2);
+    assert_eq!(report.figures[0].title, "B-스캔 · 측정 0001");
+    assert_eq!(report.figures[1].title, "두께 지도");
+    let thickness = &report.figures[1];
+    assert_eq!(
+        thickness.rgba.len(),
+        (thickness.width * thickness.height * 4) as usize
+    );
+    assert!(
+        thickness
+            .conditions
+            .iter()
+            .any(|(name, _)| name == "중앙 두께")
+    );
+
+    // PDF로 쓰고 다시 읽어 한글이 글로 남았는지 본다. 한글 글꼴이 없는 장비에서는 건너뛴다.
+    if contomo_app::fonts::load().1.is_none() {
+        eprintln!("건너뜀: 한글 글꼴이 없다");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("contomo-report-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("교각 3.pdf");
+    let (written, warning) = contomo_app::export::write_report(&report, &path, Lang::Ko).unwrap();
+    assert_eq!(written, path);
+    assert_eq!(warning, None);
+    let doc = lopdf::Document::load(&path).unwrap();
+    let pages: Vec<u32> = doc.get_pages().keys().copied().collect();
+    assert!(pages.len() >= 2, "{} 쪽", pages.len());
+    let text = squeeze(&doc.extract_text(&pages).unwrap());
+    for wanted in [
+        "콘크리트초음파검사보고서",
+        "○○교3번교각북면",
+        "교정기록",
+        "자동(표면파)",
+        "피복150mm",
+        "철근아래공극의심",
+        "두께지도",
+    ] {
+        assert!(text.contains(wanted), "{wanted}");
+    }
+    eprintln!(
+        "보고서 {} 쪽, {} 바이트",
+        pages.len(),
+        std::fs::metadata(&path).unwrap().len()
+    );
+    if let Some(keep) = std::env::var_os("CONTOMO_KEEP_REPORT") {
+        std::fs::copy(&path, keep).unwrap();
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn ui_12_all_waveforms_fill_one_screen_in_the_array_layout() {
+    use contomo_dsp::{Gather, GatherTrace};
+    let mut state = live_state();
+    state.tab = Tab::Waveform;
+    let mut harness = harness(state);
+    harness.run();
+    // 모아 보기를 켜면 엔진에 송신 소자를 알린다
+    harness.get_by_label("모아 보기").scroll_to_me();
+    harness.run();
+    harness.get_by_label("모아 보기").click();
+    harness.run();
+    assert!(harness.state().gather.on);
+    assert!(
+        harness
+            .state()
+            .outbox
+            .iter()
+            .any(|action| matches!(action, Action::Engine(Command::SetGather(Some(0)))))
+    );
+    assert!(
+        harness
+            .query_by_label_contains("어레이 데이터에서만")
+            .is_some()
+    );
+
+    // 4 × 8 배열. 송신 소자 3번(번호 2)
+    let traces = (0..32u16)
+        .map(|i| GatherTrace {
+            element: i,
+            x: Meters::from_mm(30.0 * f64::from(i % 8) - 105.0),
+            y: Meters::from_mm(30.0 * f64::from(i / 8) - 45.0),
+            samples: (i != 2).then(|| {
+                (0..240)
+                    .map(|k| (f64::from(k) * 0.3 + f64::from(i)).sin() as f32)
+                    .collect()
+            }),
+        })
+        .collect();
+    harness.state_mut().apply(Event::Gather(Arc::new(Gather {
+        tx: 2,
+        duration: Seconds::from_micros(2048.0),
+        traces,
+        peak: 1.0,
+    })));
+    harness.run();
+    let area = harness.get_by_label("모아 보기: 파형 31").rect();
+    // 가운데 영역을 거의 다 쓴다
+    assert!(area.width() > 800.0 && area.height() > 500.0, "{area:?}");
+    assert!(
+        harness
+            .query_by_label("송신 소자 3 · 파형 31 · 2048 µs")
+            .is_some()
+    );
+}
+
+/// 메모리에 두는 eframe 저장소. 프로그램을 다시 실행하는 것을 흉내 낸다.
+#[derive(Default)]
+struct MemoryStorage(std::collections::HashMap<String, String>);
+
+impl eframe::Storage for MemoryStorage {
+    fn get_string(&self, key: &str) -> Option<String> {
+        self.0.get(key).cloned()
+    }
+
+    fn set_string(&mut self, key: &str, value: String) {
+        self.0.insert(key.to_owned(), value);
+    }
+
+    fn remove_string(&mut self, key: &str) {
+        self.0.remove(key);
+    }
+
+    fn flush(&mut self) {}
+}
+
+#[test]
+fn ui_11_the_chosen_layout_moves_the_views_and_survives_a_restart() {
+    use contomo_app::state::ViewLayout;
+    // 표준 배치: 3D 뷰는 오른쪽 아래, B-스캔은 왼쪽 끝
+    let mut harness = harness(live_state());
+    harness.run();
+    let b_standard = harness.get_by_label("B-스캔 · X–Z").rect();
+    let v3d_standard = harness.get_by_label("3D 뷰").rect();
+    assert!(v3d_standard.left() > b_standard.right(), "{v3d_standard:?}");
+
+    // 설정 화면에서 "3D 크게"를 고른다
+    harness.state_mut().tab = Tab::Settings;
+    harness.run();
+    harness.get_by_label("3D 크게").scroll_to_me();
+    harness.run();
+    harness.get_by_label("3D 크게").click();
+    harness.run();
+    assert_eq!(harness.state().settings.layout, ViewLayout::Large3d);
+
+    // 실시간 화면: 3D 뷰가 왼쪽에 크게, 오른쪽 위에 B와 D, 그 아래에 C
+    harness.state_mut().tab = Tab::Live;
+    harness.run();
+    harness.run();
+    let v3d = harness.get_by_label("3D 뷰").rect();
+    let b = harness.get_by_label("B-스캔 · X–Z").rect();
+    let c = harness.get_by_label("C-스캔 · X–Y").rect();
+    assert!(
+        v3d.area() > 2.0 * v3d_standard.area(),
+        "{v3d:?} / {v3d_standard:?}"
+    );
+    let d = harness.get_by_label("D-스캔 · Y–Z").rect();
+    assert!(
+        b.left() > v3d.right() && d.left() > b.right(),
+        "{b:?} {d:?}"
+    );
+    assert!(c.top() > b.bottom() && c.left() > v3d.right(), "{c:?}");
+
+    // 단면만: 3D 뷰가 없고 3D를 그리지 않는다
+    harness.state_mut().settings.layout = ViewLayout::SlicesOnly;
+    harness.run();
+    harness.run();
+    assert!(harness.query_by_label("3D 뷰").is_none());
+    assert_eq!(harness.state().view3d.wanted, [0, 0]);
+
+    // 저장했다가 다시 읽으면(다시 실행) 같은 배치다. 배치가 없던 판의 설정은 표준이다.
+    let mut storage = MemoryStorage::default();
+    eframe::set_value(&mut storage, "settings", &harness.state().settings);
+    let reopened: Settings = eframe::get_value(&storage, "settings").unwrap();
+    assert_eq!(reopened.layout, ViewLayout::SlicesOnly);
+    let saved = storage.0["settings"].clone();
+    let old = saved.replace(",layout:SlicesOnly", "");
+    assert_ne!(old, saved, "{saved}");
+    eframe::Storage::set_string(&mut storage, "settings", old);
+    let older: Settings = eframe::get_value(&storage, "settings").unwrap();
+    assert_eq!(older.layout, ViewLayout::Standard);
+    assert_eq!(older.lang, reopened.lang);
 }

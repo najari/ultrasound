@@ -25,6 +25,7 @@ pub fn import_pk266(
         calibrations: Vec::new(),
         scans,
         maps: Vec::new(),
+        annotations: Vec::new(),
     };
     contomo_io::save_project(output, &project).map_err(|e| e.to_string())?;
     Ok(project.scans.len())
@@ -37,6 +38,60 @@ pub struct ScanReading {
     pub y_mm: Option<f64>,
     pub candidate: Option<Candidate>,
     pub reading: Reading,
+}
+
+/// MIRA 3D 측정 폴더를 프로젝트 파일로 만든다(DAT-05). 사람이 읽을 요약을 돌려준다.
+///
+/// 설명서에 없는 값(`assumptions`)은 호출한 쪽이 준 것이다. 요약에 그 값들을 가정으로 적는다.
+pub fn import_mira(
+    folder: &Path,
+    output: &Path,
+    assumptions: &contomo_io::MiraAssumptions,
+) -> Result<String, String> {
+    use std::fmt::Write as _;
+    let measurement = contomo_io::mira::import_folder(folder, assumptions)
+        .map_err(|e| format!("{}: {e}", folder.display()))?;
+    let mut report = String::new();
+    let settings = &measurement.settings;
+    let _ = writeln!(
+        report,
+        "MIRA 3D 측정 폴더(형식 버전 {})에서 측정 {}개를 읽었다",
+        measurement.version,
+        measurement.records.len()
+    );
+    // 장비가 적어 둔 음속. 교정으로 바꾸지는 않는다. 영점 시간에 해당하는 값의 뜻이
+    // 설명서에 없기 때문이다.
+    if let Some(velocity) = settings.material_velocity {
+        let _ = writeln!(report, "장비에 설정한 음속: {:.0} m/s", velocity.value());
+    }
+    if let Some(velocity) = settings.computed_velocity {
+        let _ = writeln!(report, "장비가 구한 음속: {:.0} m/s", velocity.value());
+    }
+    let _ = writeln!(report, "설명서에 없어 가정한 것:");
+    for line in measurement.assumed() {
+        let _ = writeln!(report, "  - {line}");
+    }
+    let name = folder.file_name().map_or_else(
+        || "MIRA 3D".to_owned(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let project = Project {
+        info: ProjectInfo {
+            name,
+            note: "A1040 MIRA 3D 측정 폴더에서 가져왔다. 교정은 가져오지 않았다".to_owned(),
+            ..ProjectInfo::default()
+        },
+        scans: measurement.into_scans(),
+        ..Project::default()
+    };
+    contomo_io::save_project(output, &project).map_err(|e| e.to_string())?;
+    let _ = writeln!(
+        report,
+        "스캔 {}개를 {}에 저장했다. 음속과 영점 시간은 프로그램에서 다시 교정한다",
+        project.scans.len(),
+        output.display()
+    );
+    Ok(report)
 }
 
 /// 프로젝트의 모든 스캔에서 두께를 구한다. 통과 대역은 스캔의 공칭 주파수의 0.5–1.5배다.
@@ -185,5 +240,56 @@ mod tests {
         );
         assert!(lines[3].contains(",,discontinuous,"), "{}", lines[3]);
         assert!(lines[6].starts_with("시험 300,,,"), "{}", lines[6]);
+    }
+
+    #[test]
+    fn dat_05_a_mira_folder_becomes_a_project_and_the_assumptions_are_reported() {
+        use contomo_core::{Hertz, WaveMode};
+        let dir = std::env::temp_dir().join(format!("contomo-cli-mira-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let folder = dir.join("wall-3");
+        std::fs::create_dir_all(&folder).unwrap();
+        // 설명서(26장)의 형식대로: params.txt와 선형 모드의 원시 데이터(파형 28개 × 4,096표본)
+        std::fs::write(
+            folder.join("params.txt"),
+            "version : 1.1\nanalog gain [dB] : 10\noperating frequency [kHz] : 50\nmaterial velocity [m/s] : 2600\ncomputed velocity [m/s] : 2860\n",
+        )
+        .unwrap();
+        let samples: Vec<i16> = (0..28 * 4096).map(|i| (i % 2001) as i16 - 1000).collect();
+        let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        std::fs::write(folder.join("raw_data.bin"), bytes).unwrap();
+
+        let assumptions = contomo_io::MiraAssumptions {
+            sample_rate: Hertz::from_khz(1000.0),
+            column_pitch: Meters::from_mm(30.0),
+            row_pitch: Meters::from_mm(30.0),
+            wave: WaveMode::Shear,
+            element_order: contomo_io::MiraElementOrder::RowMajor,
+        };
+        let output = dir.join("wall-3.contomo");
+        let report = import_mira(&folder, &output, &assumptions).unwrap();
+        assert!(report.contains("형식 버전 1.1"), "{report}");
+        assert!(report.contains("장비가 구한 음속: 2860 m/s"), "{report}");
+        assert!(report.contains("설명서에 없어 가정한 것"), "{report}");
+
+        let project = contomo_io::open_project(&output).unwrap();
+        assert_eq!(project.scans.len(), 1);
+        let scan = &project.scans[0];
+        assert_eq!((scan.frame.n_pairs(), scan.frame.n_samples()), (28, 4096));
+        assert_eq!(scan.frame.samples(), samples.as_slice());
+        assert_eq!(scan.geometry.pair_count(), 28);
+        // 교정은 가져오지 않는다
+        assert_eq!(scan.calibration, None);
+        assert!(project.calibrations.is_empty());
+
+        // 모르는 형식 버전은 읽지 않고 알린다
+        std::fs::write(
+            folder.join("params.txt"),
+            "version : 9.9\noperating frequency [kHz] : 50\n",
+        )
+        .unwrap();
+        let refused = import_mira(&folder, &output, &assumptions).unwrap_err();
+        assert!(refused.contains("9.9"), "{refused}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -8,6 +8,7 @@
 mod selfshot;
 
 pub mod engine;
+pub mod export;
 pub mod fonts;
 pub mod i18n;
 pub mod slices;
@@ -17,6 +18,7 @@ pub mod ui;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Instant;
 
 use contomo_render::view3d::{
@@ -57,7 +59,17 @@ pub struct ContomoApp {
     gpu3d: Option<Gpu3d>,
     /// 진단용: 화면을 그림으로 저장하고 끝낸다.
     shot: Option<selfshot::SelfShot>,
+    /// 보고서 그림으로 담으려고 받은 창의 화면과, 그때의 배율과 청
+    captured: Captured,
+    /// 다른 스레드에서 한 내보내기와 보고서 만들기의 결과: 쓴 자리 또는 실패한 까닭
+    finished: (Sender<Finished>, Receiver<Finished>),
 }
+
+/// 다른 스레드에서 한 일의 결과: 쓴 자리와 경고, 또는 실패한 까닭
+type Finished = Result<(PathBuf, Option<String>), String>;
+
+/// 화면을 받는 콜백과 앱이 함께 쥐는 자리
+type Captured = Arc<std::sync::Mutex<Vec<(Arc<egui::ColorImage>, f32, state::CaptureRequest)>>>;
 
 impl ContomoApp {
     /// `open`은 시작하자마자 열 파일이다.
@@ -95,6 +107,8 @@ impl ContomoApp {
             engine,
             gpu3d,
             shot: selfshot::SelfShot::from_env(),
+            captured: Captured::default(),
+            finished: channel(),
         };
         if let Some(path) = open {
             app.send(Command::Open(path));
@@ -148,7 +162,10 @@ impl ContomoApp {
             return;
         };
         // 3D 뷰가 없는 화면에서는 그리지 않는다
-        if !matches!(state.tab, state::Tab::Live | state::Tab::Map) {
+        if !matches!(
+            state.tab,
+            state::Tab::Live | state::Tab::Map | state::Tab::Analysis
+        ) {
             return;
         }
         let Some(shown) = state.shown_3d() else {
@@ -259,6 +276,106 @@ impl ContomoApp {
     }
 }
 
+impl ContomoApp {
+    /// 오래 걸릴 수 있는 일(대화상자, 파일 쓰기)을 다른 스레드에서 한다. `work`가 `None`을
+    /// 돌려주면 사용자가 대화상자를 닫은 것이다. 결과는 상태줄에 나온다.
+    fn in_background(
+        &self,
+        ctx: &egui::Context,
+        work: impl FnOnce() -> Option<Finished> + Send + 'static,
+    ) {
+        let (done, ctx) = (self.finished.0.clone(), ctx.clone());
+        let spawned = std::thread::Builder::new()
+            .name("contomo-export".to_owned())
+            .spawn(move || {
+                if let Some(result) = work() {
+                    // 창이 먼저 닫혔으면 받을 곳이 없다
+                    let _ = done.send(result);
+                    ctx.request_repaint();
+                }
+            });
+        if spawned.is_err() {
+            log_dialog_failure();
+        }
+    }
+
+    /// 내보낼 것을 모은 뒤, 자리를 묻고 쓴다(DAT-06).
+    fn export(&mut self, ctx: &egui::Context, kind: state::ExportKind) {
+        match kind {
+            state::ExportKind::ThicknessCsv => {
+                let Some((grid, map, coverage)) = self.state.thickness_source() else {
+                    return;
+                };
+                self.in_background(ctx, move || {
+                    let path = rfd::FileDialog::new()
+                        .add_filter("CSV", &["csv"])
+                        .set_file_name("thickness.csv")
+                        .save_file()?;
+                    let text =
+                        export::thickness_csv(&grid, &map, coverage.as_deref().map(Vec::as_slice));
+                    let written =
+                        std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()));
+                    Some(written.map(|()| (path, None)))
+                });
+            }
+            state::ExportKind::VolumeNpy => {
+                let Some(shown) = self.state.shown_3d() else {
+                    return;
+                };
+                self.in_background(ctx, move || {
+                    let path = rfd::FileDialog::new()
+                        .add_filter("NumPy", &["npy"])
+                        .set_file_name("volume.npy")
+                        .save_file()?;
+                    Some(export::write_volume_npy(&path, shown.volume()).map(|()| (path, None)))
+                });
+            }
+            state::ExportKind::FiguresPng => {
+                let figures = self.state.figures.clone();
+                self.in_background(ctx, move || {
+                    let dir = rfd::FileDialog::new().pick_folder()?;
+                    Some(export::write_figures(&dir, &figures).map(|_| (dir, None)))
+                });
+            }
+        }
+    }
+
+    /// 보고서 PDF를 만든다(RPT-02). 문서는 지금 만들고, 자리를 묻고 쓰는 일은 다른 스레드에서
+    /// 한다. 글꼴은 화면과 같은 한글 글꼴을 쓴다.
+    fn make_report(&self, ctx: &egui::Context) {
+        let lang = self.state.settings.lang;
+        let today = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let report = ui::document(&self.state, lang, today);
+        let name = if self.state.details.info.name.is_empty() {
+            "report.pdf".to_owned()
+        } else {
+            format!("{}.pdf", self.state.details.info.name)
+        };
+        self.in_background(ctx, move || {
+            let path = rfd::FileDialog::new()
+                .add_filter("PDF", &["pdf"])
+                .set_file_name(name)
+                .save_file()?;
+            Some(export::write_report(&report, &path, lang))
+        });
+    }
+
+    /// 창의 화면을 받아 두게 한다. 다음 프레임에 `logic`이 청한 자리를 오려 그림으로 만든다.
+    fn capture(&self, ctx: &egui::Context, request: state::CaptureRequest) {
+        let slot = Arc::clone(&self.captured);
+        let scale = ctx.pixels_per_point();
+        let wake = ctx.clone();
+        ctx.request_screenshot(move |screen| {
+            if let Ok(mut slot) = slot.lock() {
+                slot.push((screen, scale, request));
+            }
+            wake.request_repaint();
+        });
+    }
+}
+
 /// 대화상자 스레드를 만들지 못하면 할 수 있는 일이 없다. 다음에 다시 누르면 된다.
 fn log_dialog_failure() {}
 
@@ -266,6 +383,26 @@ impl eframe::App for ContomoApp {
     fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok(event) = self.engine.events.try_recv() {
             self.state.apply(event);
+        }
+        // 받아 둔 화면에서 청한 자리를 오려 보고서 그림으로 만든다
+        let taken: Vec<_> = self
+            .captured
+            .lock()
+            .map(|mut slot| slot.drain(..).collect())
+            .unwrap_or_default();
+        for (screen, scale, request) in taken {
+            if let Some(figure) = state::Figure::from_screen(&screen, scale, request) {
+                self.state.figures.push(figure);
+            }
+        }
+        while let Ok(done) = self.finished.1.try_recv() {
+            self.state.status = match done {
+                Ok((path, None)) => Status::Saved(path),
+                Ok((path, Some(warning))) => {
+                    Status::Error(format!("{warning}: {}", path.display()))
+                }
+                Err(reason) => Status::Error(reason),
+            };
         }
         if let Some(shot) = &mut self.shot {
             for command in shot.step(_ctx, &mut self.state) {
@@ -284,6 +421,9 @@ impl eframe::App for ContomoApp {
                 Action::Engine(command) => self.send(command),
                 Action::PickOpen => self.pick(ui.ctx(), false),
                 Action::PickSave => self.pick(ui.ctx(), true),
+                Action::Capture(request) => self.capture(ui.ctx(), *request),
+                Action::PickReport => self.make_report(ui.ctx()),
+                Action::Export(kind) => self.export(ui.ctx(), kind),
             }
         }
     }

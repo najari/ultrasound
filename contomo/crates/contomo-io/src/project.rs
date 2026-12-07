@@ -15,9 +15,10 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use contomo_core::{
-    Calibration, CalibrationMethod, CalibrationRecord, Element, Hertz, Meters, MetersPerSecond,
-    Pair, PairSet, Position, ProbeGeometry, Project, ProjectInfo, RawFrame, Scan, ScanMap,
-    ScanPlacement, Seconds, ThicknessReference, WaveMode,
+    Annotation, AnnotationKind, AnnotationShape, AnnotationTarget, Calibration, CalibrationMethod,
+    CalibrationRecord, Element, Hertz, Meters, MetersPerSecond, Pair, PairSet, Position,
+    ProbeGeometry, Project, ProjectInfo, RawFrame, Scan, ScanMap, ScanPlacement, Seconds,
+    ThicknessReference, WaveMode,
 };
 use serde::{Deserialize, Serialize};
 use zip::write::SimpleFileOptions;
@@ -26,7 +27,7 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 use crate::npy;
 
 /// 이 프로그램이 쓰는 형식 버전
-pub const FORMAT_VERSION: u32 = 3;
+pub const FORMAT_VERSION: u32 = 5;
 /// `manifest.json`의 `format` 값
 pub const FORMAT_NAME: &str = "contomo-project";
 
@@ -90,6 +91,163 @@ struct MapDto {
     /// 칸마다의 스캔 번호. `scans/0001`이 1이고 재지 않은 칸은 null이다. 순서는 `[행][열]`이다.
     cells: Vec<Option<u32>>,
 }
+
+/// `annotations.json`. 형식 버전 4에서 생겼다.
+#[derive(Serialize, Deserialize)]
+struct AnnotationsDto {
+    annotations: Vec<AnnotationDto>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct AnnotationDto {
+    kind: KindDto,
+    note: String,
+    target: TargetDto,
+    /// 표식을 찍을 때 쓰던 교정
+    placed_with: PlacedDto,
+    shape: ShapeDto,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum KindDto {
+    Rebar,
+    Duct,
+    Void,
+    Delamination,
+    BackWall,
+    Other,
+}
+
+/// 표식이 붙은 데이터. 번호는 1부터다(`scans/0001`, `maps/0001`).
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TargetDto {
+    Scan(u32),
+    Map(u32),
+}
+
+#[derive(Serialize, Deserialize)]
+struct PlacedDto {
+    velocity_m_per_s: f64,
+    zero_time_s: f64,
+}
+
+/// 좌표는 `[x, y, z]`다.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ShapeDto {
+    Point { at_m: [f64; 3] },
+    Distance { from_m: [f64; 3], to_m: [f64; 3] },
+    Box { min_m: [f64; 3], max_m: [f64; 3] },
+    Curve { points_m: Vec<[f64; 3]> },
+}
+
+fn point_to_dto(p: Position) -> [f64; 3] {
+    [p.x.value(), p.y.value(), p.z.value()]
+}
+
+fn point_from_dto(p: [f64; 3]) -> Position {
+    Position {
+        x: Meters::new(p[0]),
+        y: Meters::new(p[1]),
+        z: Meters::new(p[2]),
+    }
+}
+
+fn annotation_to_dto(note: &Annotation) -> AnnotationDto {
+    AnnotationDto {
+        kind: match note.kind {
+            AnnotationKind::Rebar => KindDto::Rebar,
+            AnnotationKind::Duct => KindDto::Duct,
+            AnnotationKind::Void => KindDto::Void,
+            AnnotationKind::Delamination => KindDto::Delamination,
+            AnnotationKind::BackWall => KindDto::BackWall,
+            AnnotationKind::Other => KindDto::Other,
+        },
+        note: note.note.clone(),
+        target: match note.target {
+            AnnotationTarget::Scan(index) => TargetDto::Scan(index as u32 + 1),
+            AnnotationTarget::Map(index) => TargetDto::Map(index as u32 + 1),
+        },
+        placed_with: PlacedDto {
+            velocity_m_per_s: note.placed_with.velocity().value(),
+            zero_time_s: note.placed_with.zero_time().value(),
+        },
+        shape: match &note.shape {
+            AnnotationShape::Point(p) => ShapeDto::Point {
+                at_m: point_to_dto(*p),
+            },
+            AnnotationShape::Distance(a, b) => ShapeDto::Distance {
+                from_m: point_to_dto(*a),
+                to_m: point_to_dto(*b),
+            },
+            AnnotationShape::Box { min, max } => ShapeDto::Box {
+                min_m: point_to_dto(*min),
+                max_m: point_to_dto(*max),
+            },
+            AnnotationShape::Curve(points) => ShapeDto::Curve {
+                points_m: points.iter().map(|p| point_to_dto(*p)).collect(),
+            },
+        },
+    }
+}
+
+fn annotation_from_dto(dto: AnnotationDto, entry: &str) -> Result<Annotation, ProjectFileError> {
+    let number = |n: u32| {
+        n.checked_sub(1)
+            .map(|index| index as usize)
+            .ok_or_else(|| invalid(entry, "스캔과 맵의 번호는 1부터다"))
+    };
+    let coordinates: Vec<f64> = match &dto.shape {
+        ShapeDto::Point { at_m } => at_m.to_vec(),
+        ShapeDto::Distance { from_m, to_m } => [from_m.as_slice(), to_m.as_slice()].concat(),
+        ShapeDto::Box { min_m, max_m } => [min_m.as_slice(), max_m.as_slice()].concat(),
+        ShapeDto::Curve { points_m } => points_m.iter().flatten().copied().collect(),
+    };
+    if coordinates.iter().any(|c| !c.is_finite()) {
+        return Err(invalid(entry, "표식의 좌표가 유한한 수가 아니다"));
+    }
+    let shape = match dto.shape {
+        ShapeDto::Point { at_m } => AnnotationShape::Point(point_from_dto(at_m)),
+        ShapeDto::Distance { from_m, to_m } => {
+            AnnotationShape::Distance(point_from_dto(from_m), point_from_dto(to_m))
+        }
+        ShapeDto::Box { min_m, max_m } => {
+            AnnotationShape::boxed(point_from_dto(min_m), point_from_dto(max_m))
+        }
+        ShapeDto::Curve { points_m } => {
+            if points_m.len() < 2 {
+                return Err(invalid(entry, "곡선의 점은 둘 이상이어야 한다"));
+            }
+            AnnotationShape::Curve(points_m.into_iter().map(point_from_dto).collect())
+        }
+    };
+    Ok(Annotation {
+        kind: match dto.kind {
+            KindDto::Rebar => AnnotationKind::Rebar,
+            KindDto::Duct => AnnotationKind::Duct,
+            KindDto::Void => AnnotationKind::Void,
+            KindDto::Delamination => AnnotationKind::Delamination,
+            KindDto::BackWall => AnnotationKind::BackWall,
+            KindDto::Other => AnnotationKind::Other,
+        },
+        shape,
+        note: dto.note,
+        target: match dto.target {
+            TargetDto::Scan(n) => AnnotationTarget::Scan(number(n)?),
+            TargetDto::Map(n) => AnnotationTarget::Map(number(n)?),
+        },
+        placed_with: Calibration::manual(
+            MetersPerSecond::new(dto.placed_with.velocity_m_per_s),
+            Seconds::new(dto.placed_with.zero_time_s),
+        )
+        .map_err(|e| invalid(entry, e))?,
+    })
+}
+
+/// 주석을 담는 항목의 이름
+const ANNOTATIONS: &str = "annotations.json";
 
 fn map_to_dto(map: &ScanMap) -> MapDto {
     MapDto {
@@ -159,6 +317,11 @@ enum MethodDto {
     SurfaceWave {
         residual_s: f64,
         pairs_used: u32,
+    },
+    /// 형식 버전 5에서 생겼다. 영점 시간은 주어진 값이다.
+    OneThickness {
+        reference: ReferenceDto,
+        half_spacing_m: f64,
     },
 }
 
@@ -253,6 +416,16 @@ fn calibration_to_dto(record: &CalibrationRecord) -> CalibrationDto {
                 residual_s: residual.value(),
                 pairs_used,
             },
+            CalibrationMethod::OneThickness {
+                reference,
+                half_spacing,
+            } => MethodDto::OneThickness {
+                reference: ReferenceDto {
+                    thickness_m: reference.thickness.value(),
+                    echo_time_s: reference.echo_time.value(),
+                },
+                half_spacing_m: half_spacing.value(),
+            },
         },
     }
 }
@@ -279,6 +452,16 @@ fn calibration_from_dto(
         } => CalibrationMethod::SurfaceWave {
             residual: Seconds::new(residual_s),
             pairs_used,
+        },
+        MethodDto::OneThickness {
+            reference,
+            half_spacing_m,
+        } => CalibrationMethod::OneThickness {
+            reference: ThicknessReference {
+                thickness: Meters::new(reference.thickness_m),
+                echo_time: Seconds::new(reference.echo_time_s),
+            },
+            half_spacing: Meters::new(half_spacing_m),
         },
     };
     let calibration = Calibration::new(
@@ -497,6 +680,15 @@ fn write_archive(
         zip.write_all(&to_json(&map_to_dto(map), &entry)?)
             .map_err(zip_io)?;
     }
+    // 주석이 없으면 항목을 만들지 않는다
+    if !project.annotations.is_empty() {
+        let dto = AnnotationsDto {
+            annotations: project.annotations.iter().map(annotation_to_dto).collect(),
+        };
+        zip.start_file(ANNOTATIONS, stored)?;
+        zip.write_all(&to_json(&dto, ANNOTATIONS)?)
+            .map_err(zip_io)?;
+    }
     zip.finish()?;
     Ok(())
 }
@@ -634,6 +826,14 @@ fn read_archive(input: impl Read + std::io::Seek) -> Result<Project, ProjectFile
         let dto: MapDto = from_json(&read_entry(&mut zip, &entry)?, &entry)?;
         maps.push(map_from_dto(dto, &entry)?);
     }
+    // 주석은 버전 4부터 있다. 항목이 없으면 주석이 없는 것이다.
+    let mut annotations = Vec::new();
+    if zip.index_for_name(ANNOTATIONS).is_some() {
+        let dto: AnnotationsDto = from_json(&read_entry(&mut zip, ANNOTATIONS)?, ANNOTATIONS)?;
+        for note in dto.annotations {
+            annotations.push(annotation_from_dto(note, ANNOTATIONS)?);
+        }
+    }
 
     let project = Project {
         info: ProjectInfo {
@@ -645,6 +845,7 @@ fn read_archive(input: impl Read + std::io::Seek) -> Result<Project, ProjectFile
         calibrations,
         scans,
         maps,
+        annotations,
     };
     project
         .validate()
@@ -704,6 +905,21 @@ mod tests {
                     CalibrationMethod::SurfaceWave {
                         residual: Seconds::from_micros(0.4),
                         pairs_used: 172,
+                    },
+                )
+                .unwrap(),
+            ),
+            // 형식 버전 5: 한 두께 교정
+            CalibrationRecord::bare(
+                Calibration::new(
+                    MetersPerSecond::new(2734.5),
+                    Seconds::from_micros(29.2),
+                    CalibrationMethod::OneThickness {
+                        reference: ThicknessReference {
+                            thickness: Meters::from_mm(448.2),
+                            echo_time: Seconds::from_micros(357.0),
+                        },
+                        half_spacing: Meters::from_mm(25.0),
                     },
                 )
                 .unwrap(),
@@ -780,6 +996,81 @@ mod tests {
                 .with_cells(vec![Some(0), None, None, None])
                 .unwrap(),
             ],
+            annotations: vec![
+                Annotation {
+                    kind: AnnotationKind::Rebar,
+                    shape: AnnotationShape::Point(Position {
+                        x: Meters::from_mm(60.0),
+                        y: Meters::from_mm(10.0),
+                        z: Meters::from_mm(150.0),
+                    }),
+                    note: "상부 철근, 피복 150".to_owned(),
+                    target: AnnotationTarget::Scan(1),
+                    placed_with: Calibration::manual(
+                        MetersPerSecond::new(2758.0),
+                        Seconds::from_micros(29.2),
+                    )
+                    .unwrap(),
+                },
+                Annotation {
+                    kind: AnnotationKind::Duct,
+                    shape: AnnotationShape::Curve(vec![
+                        Position {
+                            x: Meters::from_mm(0.0),
+                            y: Meters::from_mm(0.0),
+                            z: Meters::from_mm(210.0),
+                        },
+                        Position {
+                            x: Meters::from_mm(400.0),
+                            y: Meters::from_mm(20.0),
+                            z: Meters::from_mm(230.0),
+                        },
+                        Position {
+                            x: Meters::from_mm(800.0),
+                            y: Meters::from_mm(40.0),
+                            z: Meters::from_mm(215.0),
+                        },
+                    ]),
+                    note: String::new(),
+                    target: AnnotationTarget::Map(0),
+                    placed_with: Calibration::manual(MetersPerSecond::new(2700.0), Seconds::ZERO)
+                        .unwrap(),
+                },
+                Annotation {
+                    kind: AnnotationKind::Void,
+                    shape: AnnotationShape::boxed(
+                        Position {
+                            x: Meters::from_mm(-20.0),
+                            y: Meters::from_mm(-10.0),
+                            z: Meters::from_mm(90.0),
+                        },
+                        Position {
+                            x: Meters::from_mm(30.0),
+                            y: Meters::from_mm(15.0),
+                            z: Meters::from_mm(140.0),
+                        },
+                    ),
+                    note: "공극 의심".to_owned(),
+                    target: AnnotationTarget::Scan(0),
+                    placed_with: Calibration::manual(MetersPerSecond::new(2700.0), Seconds::ZERO)
+                        .unwrap(),
+                },
+                Annotation {
+                    kind: AnnotationKind::Other,
+                    shape: AnnotationShape::Distance(
+                        Position::default(),
+                        Position {
+                            x: Meters::from_mm(30.0),
+                            y: Meters::from_mm(40.0),
+                            z: Meters::ZERO,
+                        },
+                    ),
+                    note: String::new(),
+                    target: AnnotationTarget::Scan(0),
+                    placed_with: Calibration::manual(MetersPerSecond::new(2700.0), Seconds::ZERO)
+                        .unwrap(),
+                },
+            ],
         }
     }
 
@@ -810,9 +1101,11 @@ mod tests {
         assert_eq!(
             names,
             [
+                "annotations.json",
                 "calibration/0001.json",
                 "calibration/0002.json",
                 "calibration/0003.json",
+                "calibration/0004.json",
                 "manifest.json",
                 "maps/0001/map.json",
                 "scans/0001/meta.json",
@@ -842,6 +1135,7 @@ mod tests {
         project.info.note = "고친 비고".to_owned();
         project.scans.pop();
         project.maps.clear();
+        project.annotations.clear();
         save_project(&path, &project).unwrap();
         assert_eq!(open_project(&path).unwrap(), project);
 
@@ -888,6 +1182,7 @@ mod tests {
         // 버전 1의 교정에는 자리와 시각이 없고 자동 교정도 없다. 맵도 없다.
         let mut project = sample_project();
         project.maps.clear();
+        project.annotations.clear();
         project.calibrations.truncate(2);
         project.calibrations[1].placement = None;
         project.calibrations[1].recorded_at_unix_s = None;
@@ -901,7 +1196,7 @@ mod tests {
         let mut bytes = rewrite(&archive(&project), "manifest.json", |content| {
             String::from_utf8(content)
                 .unwrap()
-                .replace("\"format_version\": 3", "\"format_version\": 1")
+                .replace("\"format_version\": 5", "\"format_version\": 1")
                 .into_bytes()
         });
         bytes = rewrite(&bytes, "calibration/0001.json", strip);
@@ -914,6 +1209,7 @@ mod tests {
         // 버전 2의 manifest.json에는 맵 목록이 없다
         let mut project = sample_project();
         project.maps.clear();
+        project.annotations.clear();
         let bytes = rewrite(&archive(&project), "manifest.json", |content| {
             let mut value: serde_json::Value = serde_json::from_slice(&content).unwrap();
             let fields = value.as_object_mut().unwrap();
@@ -929,15 +1225,66 @@ mod tests {
         let bytes = rewrite(&archive(&sample_project()), "manifest.json", |content| {
             String::from_utf8(content)
                 .unwrap()
-                .replace("\"format_version\": 3", "\"format_version\": 4")
+                .replace("\"format_version\": 5", "\"format_version\": 6")
                 .into_bytes()
         });
         assert!(matches!(
             read_archive(Cursor::new(bytes)),
             Err(ProjectFileError::NewerFormat {
-                found: 4,
-                supported: 3
+                found: 6,
+                supported: 5
             })
+        ));
+    }
+
+    #[test]
+    fn dat_04_open_reads_format_version_3() {
+        // 버전 3에는 주석이 없다
+        let mut project = sample_project();
+        project.annotations.clear();
+        let bytes = rewrite(&archive(&project), "manifest.json", |content| {
+            String::from_utf8(content)
+                .unwrap()
+                .replace("\"format_version\": 5", "\"format_version\": 3")
+                .into_bytes()
+        });
+        assert_eq!(read_archive(Cursor::new(bytes)).unwrap(), project);
+    }
+
+    #[test]
+    fn ui_09_bad_annotations_are_refused() {
+        let edit = |from: &'static str, to: &'static str| {
+            rewrite(
+                &archive(&sample_project()),
+                "annotations.json",
+                move |content| {
+                    let text = String::from_utf8(content).unwrap();
+                    assert!(text.contains(from), "{from}");
+                    text.replacen(from, to, 1).into_bytes()
+                },
+            )
+        };
+        // 없는 스캔을 가리키는 주석, 번호 0, 음속이 범위 밖인 교정
+        for (from, to) in [
+            ("\"scan\": 2", "\"scan\": 9"),
+            ("\"map\": 1", "\"map\": 0"),
+            ("\"velocity_m_per_s\": 2758.0", "\"velocity_m_per_s\": 12.0"),
+        ] {
+            assert!(
+                matches!(
+                    read_archive(Cursor::new(edit(from, to))),
+                    Err(ProjectFileError::Invalid { .. })
+                ),
+                "{from}"
+            );
+        }
+        // 저장할 때도 걸러진다
+        let mut project = sample_project();
+        project.annotations[0].target = AnnotationTarget::Map(3);
+        let mut out = Cursor::new(Vec::new());
+        assert!(matches!(
+            write_archive(&mut out, &project),
+            Err(ProjectFileError::Invalid { .. })
         ));
     }
 

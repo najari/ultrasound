@@ -173,6 +173,7 @@ pub(super) fn adjust(ui: &mut egui::Ui, state: &mut AppState, lang: Lang) {
         state.send(Command::SetCompound(compound));
     }
 
+    report::rows(ui, state, lang);
     view3d::rows(ui, state, lang);
     display_rows(ui, state, lang);
 }
@@ -191,7 +192,7 @@ fn grid_view(
     let (half_x, half_y) = (0.5 * step.0.as_mm(), 0.5 * step.1.as_mm());
     let unit = state.settings.length_unit;
     let mut picked = None;
-    ui.vertical(|ui| {
+    let drawn = ui.vertical(|ui| {
         ui.horizontal(|ui| {
             ui.strong(tr(lang, Key::ViewMap));
             let range = state.map.thickness.as_ref().and_then(|t| t.range);
@@ -286,11 +287,12 @@ fn grid_view(
             }
         });
     });
+    remember_rect(ui.ctx(), tr(lang, Key::ViewMap), drawn.response.rect);
     picked
 }
 
 /// 그림을 텍스처로 올린다. 그림이 바뀌었을 때만 다시 올린다.
-fn upload(
+pub(super) fn upload(
     ui: &egui::Ui,
     slot: &mut Option<(u64, egui::TextureHandle)>,
     name: &str,

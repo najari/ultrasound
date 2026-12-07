@@ -21,7 +21,7 @@
 
 ## 소프트웨어 개발
 
-[contomo/](contomo/)에서 ConTomo를 개발한다. 4단계(맵과 3D)까지 만들었다. 저장한 줄 스캔 데이터에서 두께를 구하고, 시뮬레이터나 TCP로 연결한 장치의 어레이 데이터를 GPU로 재구성해 단면 영상과 3D 뷰로 본다. 격자 스캔으로 합성 볼륨과 두께 지도를 만든다. 실제 장치는 아직 연결해 보지 않았다. 단계별 결과는 [0단계 기록](contomo/docs/spike.md), [1단계 기록](contomo/docs/phase1.md), [2단계 기록](contomo/docs/phase2.md), [3단계 기록](contomo/docs/phase3.md), [4단계 기록](contomo/docs/phase4.md)에 있다.
+[contomo/](contomo/)에서 ConTomo를 개발한다. 5단계(분석과 마무리)까지 만들었다. 저장한 줄 스캔 데이터에서 두께를 구하고, 시뮬레이터나 TCP·직렬로 연결한 장치의 어레이 데이터를 GPU로 재구성해 단면 영상과 3D 뷰로 본다. 격자 스캔으로 합성 볼륨과 두께 지도를 만들고, 판독한 결과를 주석으로 남겨 한글 PDF 보고서로 낸다. 실제 장치는 아직 연결해 보지 않았고 설치 파일 대신 휴대용 ZIP 묶음이 있다. 단계별 결과는 [0단계 기록](contomo/docs/spike.md), [1단계 기록](contomo/docs/phase1.md), [2단계 기록](contomo/docs/phase2.md), [3단계 기록](contomo/docs/phase3.md), [4단계 기록](contomo/docs/phase4.md), [5단계 기록](contomo/docs/phase5.md)에, 쓰는 법은 [사용 설명서](contomo/docs/manual.md)에 있다.
 
 ## 두께 산출 알고리즘 검증
 

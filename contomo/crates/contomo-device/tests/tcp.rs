@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use contomo_core::Meters;
 use contomo_device::{
-    AcqMode, AcquisitionParams, Device, DeviceError, ServerHandle, SimProbe, SimScene, SimServer,
-    TcpDevice,
+    AcqMode, AcquisitionParams, Device, DeviceError, LinkDevice, ServerHandle, SimProbe, SimScene,
+    SimServer,
 };
 
 fn server(probe: SimProbe, rate_hz: f64) -> ServerHandle {
@@ -17,12 +17,12 @@ fn server(probe: SimProbe, rate_hz: f64) -> ServerHandle {
         .unwrap()
 }
 
-fn connect(server: &ServerHandle) -> TcpDevice {
-    TcpDevice::connect(&server.addr.to_string()).unwrap()
+fn connect(server: &ServerHandle) -> LinkDevice {
+    LinkDevice::connect(&server.address()).unwrap()
 }
 
 /// 프레임 `count`개를 받는다. 하나에 2초까지 기다린다.
-fn take(device: &mut TcpDevice, count: usize) -> Vec<u64> {
+fn take(device: &mut LinkDevice, count: usize) -> Vec<u64> {
     (0..count)
         .map(|_| device.next_frame(Duration::from_secs(2)).unwrap().seq())
         .collect()
@@ -198,12 +198,12 @@ fn dev_04_connecting_to_nothing_fails_without_hanging() {
     };
     let started = Instant::now();
     assert!(matches!(
-        TcpDevice::connect(&format!("127.0.0.1:{port}")),
+        LinkDevice::connect(&format!("127.0.0.1:{port}")),
         Err(DeviceError::Disconnected(_))
     ));
     assert!(started.elapsed() < Duration::from_secs(5));
     assert!(matches!(
-        TcpDevice::connect("주소가 아니다"),
+        LinkDevice::connect("주소가 아니다"),
         Err(DeviceError::Disconnected(_))
     ));
 }

@@ -2,6 +2,7 @@
 //!
 //! 원시 파형이 원본이고, 측정값은 교정과 처리 조건으로 언제든 다시 만든다.
 
+use crate::annotation::{Annotation, AnnotationTarget};
 use crate::calibration::Calibration;
 use crate::frame::RawFrame;
 use crate::geometry::ProbeGeometry;
@@ -76,6 +77,8 @@ pub enum ProjectError {
     DanglingCell { map: usize, scan: usize },
     #[error("맵 {map}의 칸이 가리키는 스캔 {scan}에 탐촉자를 댄 자리가 없다")]
     CellWithoutPlacement { map: usize, scan: usize },
+    #[error("주석 {annotation}이 없는 스캔이나 맵을 가리킨다")]
+    DanglingAnnotation { annotation: usize },
 }
 
 /// 프로젝트
@@ -86,6 +89,8 @@ pub struct Project {
     pub scans: Vec<Scan>,
     /// 격자 스캔. 칸이 [`Project::scans`]의 스캔을 가리킨다.
     pub maps: Vec<ScanMap>,
+    /// 판독한 결과. 스캔이나 맵의 볼륨에 붙는다.
+    pub annotations: Vec<Annotation>,
 }
 
 impl Project {
@@ -119,6 +124,15 @@ impl Project {
                     }
                     Some(_) => {}
                 }
+            }
+        }
+        for (annotation, note) in self.annotations.iter().enumerate() {
+            let exists = match note.target {
+                AnnotationTarget::Scan(scan) => scan < self.scans.len(),
+                AnnotationTarget::Map(map) => map < self.maps.len(),
+            };
+            if !exists {
+                return Err(ProjectError::DanglingAnnotation { annotation });
             }
         }
         Ok(())

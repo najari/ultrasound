@@ -81,9 +81,91 @@ pub fn calibrate_two_thickness(
     )
 }
 
+/// 한 두께 교정(CAL-05). 영점 시간을 고정하고, 두께를 아는 한 곳의 에코 시각에서 음속만
+/// 구한다. 영점 시간은 앞서 구한 교정(두 두께, 표면파)이나 수동 입력의 값을 쓴다.
+pub fn calibrate_one_thickness(
+    reference: ThicknessReference,
+    zero_time: Seconds,
+    half_spacing: Meters,
+) -> Result<Calibration, CalibrationError> {
+    if !(reference.thickness.is_finite() && reference.thickness.value() > 0.0) {
+        return Err(CalibrationError::BadReferenceThickness);
+    }
+    let travel = reference.echo_time - zero_time;
+    if !(travel.is_finite() && travel.value() > 0.0) {
+        return Err(CalibrationError::EchoBeforeZeroTime);
+    }
+    let velocity: MetersPerSecond = round_trip_path(reference.thickness, half_spacing) / travel;
+    Calibration::new(
+        velocity,
+        zero_time,
+        CalibrationMethod::OneThickness {
+            reference,
+            half_spacing,
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cal_05_one_thickness_gives_the_two_thickness_velocity_when_the_zero_time_is_given() {
+        let truth = cal(2758.0, 29.2);
+        for a_mm in [0.0, 25.0] {
+            let a = Meters::from_mm(a_mm);
+            let reference = |d_mm: f64, jitter_us: f64| {
+                let thickness = Meters::from_mm(d_mm);
+                ThicknessReference {
+                    thickness,
+                    echo_time: echo_time_for(thickness, &truth, a)
+                        + Seconds::from_micros(jitter_us),
+                }
+            };
+            // 두 두께 교정으로 영점 시간과 음속을 구한다. 에코 시각에 흔들림을 넣는다.
+            let two = calibrate_two_thickness([reference(569.9, 0.4), reference(210.3, -0.3)], a)
+                .unwrap();
+            // 그 영점 시간을 주고, 두께를 아는 다른 한 곳에서 음속만 구한다
+            for (d_mm, jitter) in [(569.9, 0.4), (210.3, -0.3), (400.0, 0.5), (800.0, -0.5)] {
+                let one =
+                    calibrate_one_thickness(reference(d_mm, jitter), two.zero_time(), a).unwrap();
+                let gap = (one.velocity().value() - two.velocity().value()).abs();
+                assert!(gap <= 20.0, "{d_mm} mm: {gap:.1} m/s");
+                assert_eq!(one.zero_time(), two.zero_time());
+                assert!(matches!(
+                    one.method(),
+                    CalibrationMethod::OneThickness { .. }
+                ));
+            }
+            // 흔들림이 없으면 참값과 같다
+            let exact =
+                calibrate_one_thickness(reference(400.0, 0.0), truth.zero_time(), a).unwrap();
+            assert!((exact.velocity().value() - 2758.0).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn cal_05_one_thickness_rejects_unusable_input() {
+        let r = |d_mm: f64, t_us: f64| ThicknessReference {
+            thickness: Meters::from_mm(d_mm),
+            echo_time: Seconds::from_micros(t_us),
+        };
+        let t0 = Seconds::from_micros(30.0);
+        assert_eq!(
+            calibrate_one_thickness(r(0.0, 300.0), t0, Meters::ZERO),
+            Err(CalibrationError::BadReferenceThickness)
+        );
+        assert_eq!(
+            calibrate_one_thickness(r(300.0, 30.0), t0, Meters::ZERO),
+            Err(CalibrationError::EchoBeforeZeroTime)
+        );
+        // 300 mm에 왕복 20 µs → 30,000 m/s
+        assert!(matches!(
+            calibrate_one_thickness(r(300.0, 50.0), t0, Meters::ZERO),
+            Err(CalibrationError::VelocityOutOfRange(_))
+        ));
+    }
 
     fn cal(v: f64, t0_us: f64) -> Calibration {
         Calibration::manual(MetersPerSecond::new(v), Seconds::from_micros(t0_us)).unwrap()

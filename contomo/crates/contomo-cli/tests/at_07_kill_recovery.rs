@@ -40,7 +40,7 @@ fn at_07_frames_received_before_a_kill_are_recovered_ten_times() {
         .unwrap()
         .spawn()
         .unwrap();
-    let addr = server.addr.to_string();
+    let addr = server.address();
     let dir = TempDir::new("at07");
     let mut in_flight_total = 0;
 
@@ -151,7 +151,7 @@ fn cli_02_record_survives_three_disconnects_without_losing_frames() {
         .args([
             "record",
             "--connect",
-            &server.addr.to_string(),
+            &server.address(),
             "--frames",
             "120",
             "--work",

@@ -19,6 +19,8 @@ pub enum CalibrationError {
     BadReferenceThickness,
     #[error("두 기준점의 경로 길이 또는 에코 시각이 같아 음속을 구할 수 없다")]
     DegenerateReferences,
+    #[error("에코가 영점 시간보다 늦지 않아 음속을 구할 수 없다")]
+    EchoBeforeZeroTime,
 }
 
 /// 두께를 아는 한 곳에서 잰 값
@@ -38,6 +40,12 @@ pub enum CalibrationMethod {
     /// 두께를 아는 두 곳에서 구했다
     TwoThickness {
         references: [ThicknessReference; 2],
+        /// 계산에 쓴 탐촉자 간격의 절반
+        half_spacing: Meters,
+    },
+    /// 두께를 아는 한 곳에서 영점 시간을 고정하고 음속만 구했다(CAL-05)
+    OneThickness {
+        reference: ThicknessReference,
         /// 계산에 쓴 탐촉자 간격의 절반
         half_spacing: Meters,
     },

@@ -456,7 +456,7 @@ impl Processing {
     }
 
     /// 프레임 하나를 주어진 교정으로 재구성한다. 실시간 화면과 같은 처리 조건을 쓴다.
-    fn cell_volume(
+    pub(super) fn cell_volume(
         &mut self,
         raw: &RawFrame,
         geometry: &ProbeGeometry,

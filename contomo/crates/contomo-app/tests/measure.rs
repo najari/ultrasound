@@ -70,7 +70,7 @@ fn server(probe: SimProbe, rate_hz: f64) -> ServerHandle {
 }
 
 fn connect(engine: &EngineHandle, server: &ServerHandle) {
-    let address = server.addr.to_string();
+    let address = server.address();
     engine.commands.send(Command::Connect(address)).unwrap();
     let seen = wait_for(engine, |e| matches!(e, Event::Playback { .. }));
     assert!(
@@ -96,7 +96,7 @@ fn dev_04_a_tcp_device_drives_the_live_screen() {
     let dir = TempDir::new("tcp");
     let server = server(SimProbe::Matrix4x8, 10.0);
     let engine = engine_in(&dir.0);
-    let address = server.addr.to_string();
+    let address = server.address();
     engine
         .commands
         .send(Command::Connect(address.clone()))
@@ -433,4 +433,37 @@ fn nfr_06_saving_is_warned_about_and_then_blocked_as_the_disk_fills() {
     wait_for(&engine, |e| matches!(e, Event::Trace(_)));
     engine.commands.send(Command::SaveFrame).unwrap();
     wait_for(&engine, |e| matches!(e, Event::Failed(_)));
+}
+
+#[test]
+fn dev_07_a_switched_off_element_is_reported_with_battery_and_temperature() {
+    let engine = engine::spawn(|| {}).unwrap();
+    let send = |command: Command| engine.commands.send(command).unwrap();
+    send(Command::UseSimulator(SimProbe::Matrix4x8));
+    // 시뮬레이터에서 소자 하나(번호 5)를 끈다
+    send(Command::SetScene(Box::new(SimScene {
+        dead_elements: vec![5],
+        ..SimScene::default()
+    })));
+    send(Command::Play);
+    let seen = wait_for(&engine, |e| matches!(e, Event::Elements(_)));
+    let Some(Event::Elements(status)) = seen.last() else {
+        unreachable!();
+    };
+    // 배열 그림에 쓸 자리와 수준이 소자마다 온다. 끈 소자만 약하다.
+    assert_eq!(status.positions.len(), 32);
+    assert_eq!(status.levels.level_db.len(), 32);
+    assert_eq!(status.levels.weak_elements(), vec![5]);
+    // 배터리와 온도도 온다
+    let seen = wait_for(&engine, |e| matches!(e, Event::Health(_)));
+    assert!(
+        matches!(seen.last(), Some(Event::Health(health)) if health.battery_percent.is_some() && health.temperature_c.is_some())
+    );
+
+    // 다시 켜면 약한 소자가 없다
+    send(Command::SetScene(Box::default()));
+    wait_for(
+        &engine,
+        |e| matches!(e, Event::Elements(status) if status.levels.weak_elements().is_empty()),
+    );
 }

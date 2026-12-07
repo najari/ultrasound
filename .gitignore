@@ -2,3 +2,5 @@
 data/
 __pycache__/
 contomo/target/
+# 에이전트 도구가 쓰는 작업 트리와 설정
+.claude/

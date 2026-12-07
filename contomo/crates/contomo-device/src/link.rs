@@ -1,16 +1,16 @@
-//! TCP 장치 연결(DEV-04)과 연결 복구(DEV-06).
+//! 프로토콜로 연결한 장치: TCP(DEV-04)와 직렬(DEV-05), 연결 복구(DEV-06).
 
 use std::collections::VecDeque;
-use std::io::{ErrorKind, Read, Write};
+use std::io::ErrorKind;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 use contomo_core::RawFrame;
 
 use crate::protocol::{
-    Decoder, FrameAssembler, Message, NackCode, ProtocolError, Reply, Request, WavePacket,
-    WireParams, encode,
+    FrameAssembler, Message, NackCode, ProtocolError, Reply, Request, WavePacket, WireParams,
 };
+use crate::transport::{DEFAULT_BAUD, Framing, SerialLink, Transport, Unframer, frame};
 use crate::{AcqMode, AcquisitionParams, Device, DeviceError, DeviceInfo, Health};
 
 /// 연결을 맺을 때 기다리는 시간
@@ -33,39 +33,109 @@ fn disconnected(e: std::io::Error) -> DeviceError {
     DeviceError::Disconnected(e.to_string())
 }
 
-/// 소켓 하나와 그 위의 메시지 복호기
+/// 장치가 있는 곳
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Endpoint {
+    /// `주소:포트`
+    Tcp(String),
+    /// 직렬 포트(`COM3`, `/dev/ttyACM0`)와 속도
+    Serial { port: String, baud: u32 },
+}
+
+impl Endpoint {
+    /// 화면이나 명령줄에 적은 주소를 읽는다.
+    ///
+    /// `COM3`, `/dev/ttyACM0`, `serial:이름`은 직렬 포트다. 뒤에 `@속도`를 붙일 수 있다
+    /// (`COM3@115200`). 나머지는 TCP 주소로 본다.
+    pub fn parse(address: &str) -> Self {
+        let address = address.trim();
+        let serial = |text: &str| {
+            let (port, baud) = match text.rsplit_once('@') {
+                Some((port, baud)) => match baud.trim().parse() {
+                    Ok(baud) => (port, baud),
+                    Err(_) => (text, DEFAULT_BAUD),
+                },
+                None => (text, DEFAULT_BAUD),
+            };
+            Self::Serial {
+                port: port.trim().to_owned(),
+                baud,
+            }
+        };
+        if let Some(rest) = address.strip_prefix("serial:") {
+            return serial(rest);
+        }
+        let upper = address.to_ascii_uppercase();
+        let com = upper
+            .strip_prefix("COM")
+            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
+        if com || address.starts_with("/dev/") || address.starts_with(r"\\.\") {
+            return serial(address);
+        }
+        Self::Tcp(address.to_owned())
+    }
+
+    fn open(&self) -> Result<Link, DeviceError> {
+        match self {
+            Self::Tcp(addr) => {
+                let mut last = DeviceError::Disconnected(format!("주소 {addr}를 찾지 못했다"));
+                for target in addr.to_socket_addrs().map_err(disconnected)? {
+                    match TcpStream::connect_timeout(&target, CONNECT_TIMEOUT) {
+                        Ok(stream) => {
+                            stream.set_nodelay(true).map_err(disconnected)?;
+                            stream
+                                .set_write_timeout(Some(REPLY_TIMEOUT))
+                                .map_err(disconnected)?;
+                            return Ok(Link::new(Box::new(stream), Framing::Length));
+                        }
+                        Err(e) => last = disconnected(e),
+                    }
+                }
+                Err(last)
+            }
+            Self::Serial { port, baud } => {
+                let opened = SerialLink::open(port, *baud)
+                    .map_err(|e| DeviceError::Disconnected(format!("{port}: {e}")))?;
+                let mut link = Link::new(Box::new(opened), Framing::Cobs);
+                // 받는 쪽 버퍼에 남은 반쪽 메시지를 끊는다(protocol.md 2절)
+                link.transport.send(&[0]).map_err(disconnected)?;
+                Ok(link)
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for Endpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Tcp(addr) => f.write_str(addr),
+            Self::Serial { port, baud } => write!(f, "{port}@{baud}"),
+        }
+    }
+}
+
+/// 통로 하나와 그 위의 메시지 복호기
 struct Link {
-    stream: TcpStream,
-    decoder: Decoder,
+    transport: Box<dyn Transport>,
+    framing: Framing,
+    decoder: Unframer,
     buffer: Vec<u8>,
 }
 
 impl Link {
-    fn open(addr: &str) -> Result<Self, DeviceError> {
-        let mut last = DeviceError::Disconnected(format!("주소 {addr}를 찾지 못했다"));
-        for target in addr.to_socket_addrs().map_err(disconnected)? {
-            match TcpStream::connect_timeout(&target, CONNECT_TIMEOUT) {
-                Ok(stream) => {
-                    stream.set_nodelay(true).map_err(disconnected)?;
-                    stream
-                        .set_write_timeout(Some(REPLY_TIMEOUT))
-                        .map_err(disconnected)?;
-                    return Ok(Self {
-                        stream,
-                        decoder: Decoder::default(),
-                        buffer: vec![0; 256 * 1024],
-                    });
-                }
-                Err(e) => last = disconnected(e),
-            }
+    fn new(transport: Box<dyn Transport>, framing: Framing) -> Self {
+        Self {
+            transport,
+            framing,
+            decoder: Unframer::new(framing),
+            buffer: vec![0; 256 * 1024],
         }
-        Err(last)
     }
 
     fn send(&mut self, request: &Request) -> Result<(), DeviceError> {
-        let bytes = encode(&Message::Request(request.clone()))
+        let bytes = frame(self.framing, &Message::Request(request.clone()))
             .map_err(|e| DeviceError::Protocol(e.to_string()))?;
-        self.stream.write_all(&bytes).map_err(disconnected)
+        self.transport.send(&bytes).map_err(disconnected)
     }
 
     /// 메시지 하나를 기다린다. 그때까지 오지 않으면 `Ok(None)`이다.
@@ -77,8 +147,9 @@ impl Link {
             match self.decoder.next_message() {
                 Ok(Some(message)) => return Ok(Some(message)),
                 Ok(None) => {}
-                // 길이가 깨지면 메시지의 경계를 다시 찾을 수 없다
-                Err(e @ ProtocolError::BadLength(_)) => {
+                // TCP에서 길이가 깨지면 메시지의 경계를 다시 찾을 수 없다. 직렬은 다음
+                // 0x00부터 다시 읽는다.
+                Err(e @ ProtocolError::BadLength(_)) if self.framing == Framing::Length => {
                     return Err(DeviceError::Disconnected(e.to_string()));
                 }
                 Err(_) => continue,
@@ -87,10 +158,7 @@ impl Link {
             if remaining.is_zero() {
                 return Ok(None);
             }
-            self.stream
-                .set_read_timeout(Some(remaining.max(Duration::from_millis(1))))
-                .map_err(disconnected)?;
-            match self.stream.read(&mut self.buffer) {
+            match self.transport.read_for(&mut self.buffer, remaining) {
                 Ok(0) => {
                     return Err(DeviceError::Disconnected("장치가 연결을 닫았다".to_owned()));
                 }
@@ -105,9 +173,10 @@ impl Link {
     }
 }
 
-/// 프로토콜(`protocol` 모듈)대로 TCP로 연결한 장치
-pub struct TcpDevice {
-    addr: String,
+/// 프로토콜(`protocol` 모듈)대로 TCP나 직렬로 연결한 장치
+pub struct LinkDevice {
+    /// 다시 연결할 곳. 메모리 통로로 만든 장치에는 없다.
+    endpoint: Option<Endpoint>,
     link: Link,
     info: DeviceInfo,
     assembler: FrameAssembler,
@@ -124,14 +193,28 @@ pub struct TcpDevice {
     rejected_before: u64,
 }
 
-impl TcpDevice {
-    /// `주소:포트`로 연결하고 장치 정보를 받는다. 프로토콜의 주 버전이 다르면 거부한다.
-    pub fn connect(addr: &str) -> Result<Self, DeviceError> {
-        let mut link = Link::open(addr)?;
+impl LinkDevice {
+    /// 주소([`Endpoint::parse`])로 연결하고 장치 정보를 받는다. 프로토콜의 주 버전이
+    /// 다르면 거부한다.
+    pub fn connect(address: &str) -> Result<Self, DeviceError> {
+        Self::open(Endpoint::parse(address))
+    }
+
+    pub fn open(endpoint: Endpoint) -> Result<Self, DeviceError> {
+        let link = endpoint.open()?;
+        Self::start_on(link, Some(endpoint))
+    }
+
+    /// 이미 연 통로 위에서 장치를 쓴다. 끊기면 다시 연결하지 못한다.
+    pub fn over(transport: Box<dyn Transport>, framing: Framing) -> Result<Self, DeviceError> {
+        Self::start_on(Link::new(transport, framing), None)
+    }
+
+    fn start_on(mut link: Link, endpoint: Option<Endpoint>) -> Result<Self, DeviceError> {
         let info = Self::ask_info(&mut link)?;
         let assembler = FrameAssembler::new(&info.geometry, info.n_samples, info.sample_rate);
         Ok(Self {
-            addr: addr.to_owned(),
+            endpoint,
             link,
             info,
             assembler,
@@ -161,8 +244,15 @@ impl TcpDevice {
         }
     }
 
-    pub fn address(&self) -> &str {
-        &self.addr
+    /// 연결한 곳. 메모리 통로면 "memory"다.
+    pub fn address(&self) -> String {
+        self.endpoint
+            .as_ref()
+            .map_or_else(|| "memory".to_owned(), ToString::to_string)
+    }
+
+    pub fn endpoint(&self) -> Option<&Endpoint> {
+        self.endpoint.as_ref()
     }
 
     pub fn stats(&self) -> LinkStats {
@@ -216,11 +306,16 @@ impl TcpDevice {
         }
     }
 
-    /// 같은 주소로 다시 연결하고 수집 조건과 수집 상태를 되돌린다.
+    /// 같은 곳으로 다시 연결하고 수집 조건과 수집 상태를 되돌린다.
     ///
     /// 다시 연결한 장치의 배열 기하나 표본 수가 앞의 것과 다르면 거부한다.
     pub fn reconnect(&mut self) -> Result<(), DeviceError> {
-        let mut link = Link::open(&self.addr)?;
+        let Some(endpoint) = &self.endpoint else {
+            return Err(DeviceError::Disconnected(
+                "다시 연결할 곳을 모른다".to_owned(),
+            ));
+        };
+        let mut link = endpoint.open()?;
         let info = Self::ask_info(&mut link)?;
         if info.geometry != self.info.geometry || info.n_samples != self.info.n_samples {
             return Err(DeviceError::Protocol(
@@ -257,7 +352,7 @@ impl TcpDevice {
     }
 }
 
-impl Device for TcpDevice {
+impl Device for LinkDevice {
     fn info(&self) -> &DeviceInfo {
         &self.info
     }
@@ -312,5 +407,37 @@ impl Device for TcpDevice {
                 "Health를 기다렸는데 {other:?}가 왔다"
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dev_05_serial_and_tcp_addresses_are_told_apart() {
+        let serial = |port: &str, baud| Endpoint::Serial {
+            port: port.to_owned(),
+            baud,
+        };
+        assert_eq!(Endpoint::parse("COM3"), serial("COM3", DEFAULT_BAUD));
+        assert_eq!(Endpoint::parse(" com12@115200 "), serial("com12", 115_200));
+        assert_eq!(
+            Endpoint::parse("/dev/ttyACM0"),
+            serial("/dev/ttyACM0", DEFAULT_BAUD)
+        );
+        assert_eq!(
+            Endpoint::parse("serial:ttyUSB0@9600"),
+            serial("ttyUSB0", 9600)
+        );
+        assert_eq!(
+            Endpoint::parse("192.168.0.10:7342"),
+            Endpoint::Tcp("192.168.0.10:7342".to_owned())
+        );
+        assert_eq!(
+            Endpoint::parse("computer:7342"),
+            Endpoint::Tcp("computer:7342".to_owned())
+        );
+        assert_eq!(serial("COM3", 921_600).to_string(), "COM3@921600");
     }
 }

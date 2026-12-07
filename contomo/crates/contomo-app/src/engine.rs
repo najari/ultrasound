@@ -15,18 +15,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use contomo_core::{
-    AnalyticFrame, Calibration, CalibrationRecord, Hertz, Meters, ProbeGeometry, Project,
-    ProjectInfo, RawFrame, ScanPlacement, Seconds, ThicknessReference, Volume, VolumeGrid,
+    AnalyticFrame, Annotation, AnnotationKind, Calibration, CalibrationRecord, Hertz, Meters,
+    ProbeGeometry, Project, ProjectInfo, RawFrame, ScanPlacement, Seconds, ThicknessReference,
+    Volume, VolumeGrid,
 };
 use contomo_device::{
-    AcqMode, AcquisitionLimits, AcquisitionParams, Device, DeviceError, DeviceInfo, LinkStats,
-    ReplayDevice, SimDevice, SimProbe, SimScene, TcpDevice,
+    AcqMode, AcquisitionLimits, AcquisitionParams, Device, DeviceError, DeviceInfo, Health,
+    LinkDevice, LinkStats, ReplayDevice, SimDevice, SimProbe, SimScene,
 };
 use contomo_dsp::{
-    DirectMute, FrameParams, PreprocessParams, Preprocessor, ScanReading, SurfaceMute,
-    SurfaceWaveParams, ThicknessMap, ThicknessParams, VolumeThicknessParams,
-    calibrate_surface_wave, calibrate_two_thickness, candidate, find_echo, half_spacing_of,
-    mute_direct, preprocess_frame, read_scans, read_single, reconstruct_cpu, thickness_map,
+    DirectMute, ElementLevels, FrameParams, PreprocessParams, Preprocessor, ScanReading,
+    SurfaceMute, SurfaceWaveParams, ThicknessMap, ThicknessParams, VolumeThicknessParams,
+    calibrate_one_thickness, calibrate_surface_wave, calibrate_two_thickness, candidate,
+    element_levels, find_echo, half_spacing_of, mute_direct, preprocess_frame, read_scans,
+    read_single, reconstruct_cpu, thickness_map,
 };
 use contomo_recon::{DEFAULT_SLABS, GpuReconstructor};
 use crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError, bounded, select, unbounded};
@@ -206,6 +208,8 @@ pub enum Command {
     SetCalibration(Calibration),
     /// 두 두께 교정. `(스캔 번호, 기준 두께)` 둘을 준다.
     CalibrateTwoThickness([(usize, Meters); 2]),
+    /// 스캔 하나와 그 두께로 음속만 다시 구한다. 영점 시간은 그대로다(CAL-05).
+    CalibrateOneThickness(usize, Meters),
     SetProcessing(ProcessingParams),
     /// 장치에 보내는 수집 조건
     SetAcquisition(AcquisitionParams),
@@ -230,6 +234,21 @@ pub enum Command {
     SetCompound(Compound),
     /// 맵을 다시 합성하는 일을 그만둔다.
     CancelRebuild,
+    /// 고른 스캔의 음속과 영점 시간을 표면 직접파로 다시 구한다(CAL-03). 어레이 스캔에서만 된다.
+    AutoCalibrate,
+    /// 주석을 더한다(UI-09).
+    AddAnnotation(Box<Annotation>),
+    /// 주석의 종류와 메모를 고친다.
+    UpdateAnnotation {
+        index: usize,
+        kind: AnnotationKind,
+        note: String,
+    },
+    DeleteAnnotation(usize),
+    /// 프로젝트 정보(이름, 구조물, 검사자, 비고)를 고친다. 보고서의 첫 쪽에 들어간다.
+    SetProjectInfo(ProjectInfo),
+    /// 전체 파형 모아 보기(UI-12)의 송신 소자. `None`이면 모아 보기를 끈다.
+    SetGather(Option<u16>),
 }
 
 /// 스캔 목록에 보여 줄 정보
@@ -332,12 +351,42 @@ pub enum Event {
         /// 쓰다 만 스캔의 수. 버렸다.
         incomplete: usize,
     },
+    /// 프로젝트의 주석 전체. 바뀔 때마다 다시 온다.
+    Annotations(Vec<Annotation>),
+    /// 프로젝트 정보와 교정 기록. 열거나 교정을 고치거나 정보를 고칠 때 온다.
+    Details(Arc<ProjectDetails>),
+    /// 소자별 신호 수준(DEV-07)
+    Elements(Arc<ElementStatus>),
+    /// 전체 파형 모아 보기(UI-12). 모아 보기를 켰을 때 프레임마다 온다.
+    Gather(Arc<contomo_dsp::Gather>),
+    /// 장치의 배터리와 온도
+    Health(Health),
     /// 맵의 상태가 바뀌었다.
     Map(Arc<MapView>),
     /// 맵을 다시 합성하는 중이면 `(넣은 칸, 전체 칸)`, 끝났으면 `None`
     MapProgress(Option<(usize, usize)>),
     Saved(PathBuf),
     Failed(String),
+}
+
+/// 보고서에 넣을 프로젝트의 정보
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProjectDetails {
+    pub info: ProjectInfo,
+    /// 교정 기록. 실시간 측정이면 지금 쓰는 교정 하나다.
+    pub calibrations: Vec<CalibrationRecord>,
+    /// 스캔마다 이름과 그 스캔이 쓰는 교정의 번호(0부터)
+    pub scans: Vec<(String, Option<usize>)>,
+    /// 실시간 측정이면 장치의 모델과 펌웨어 버전. 저장한 파일에는 이 정보가 없다.
+    pub device: Option<String>,
+}
+
+/// 소자의 자리와 신호 수준. 배열 그림을 그리는 데 쓴다.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ElementStatus {
+    /// 소자의 X, Y 좌표. 순서는 배열 기하의 소자 순서다.
+    pub positions: Vec<(Meters, Meters)>,
+    pub levels: ElementLevels,
 }
 
 /// 화면이 쥐는 채널의 끝
@@ -405,7 +454,7 @@ pub fn spawn_with(
 enum Source {
     Replay(ReplayDevice),
     Sim(SimDevice),
-    Tcp(TcpDevice),
+    Link(LinkDevice),
 }
 
 impl Source {
@@ -413,7 +462,7 @@ impl Source {
         match self {
             Self::Replay(d) => d,
             Self::Sim(d) => d,
-            Self::Tcp(d) => d,
+            Self::Link(d) => d,
         }
     }
 
@@ -455,10 +504,14 @@ struct DeviceLink {
 enum DeviceNote {
     Link(LinkState),
     Stats(LinkStats),
+    Health(Health),
     /// 한 프레임 측정의 결과
     Shot(Arc<RawFrame>),
     ShotFailed(String),
 }
+
+/// 장치의 배터리와 온도를 묻는 간격
+const HEALTH_INTERVAL: Duration = Duration::from_secs(2);
 
 /// 한 프레임을 받는 데 기다리는 시간
 const SHOT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -470,7 +523,7 @@ fn take_shot(src: &mut Source, reconnect_wait: Duration) -> Result<RawFrame, Dev
     }
     let mut started = src.device().start(AcqMode::Single);
     if matches!(started, Err(DeviceError::Disconnected(_)))
-        && let Source::Tcp(tcp) = src
+        && let Source::Link(tcp) = src
     {
         started = tcp
             .recover(RECONNECT_ATTEMPTS, reconnect_wait)
@@ -498,6 +551,8 @@ fn device_thread(commands: &Receiver<DeviceCommand>, link: &DeviceLink) {
     let mut source: Option<Box<Source>> = None;
     let mut playing = false;
     let mut stats = LinkStats::default();
+    // 배터리와 온도는 가끔만 묻는다
+    let mut health_asked: Option<Instant> = None;
     // 처리가 밀려 채널이 차 있으면 가장 오래된 것을 버리고 넣는다
     let send = |message: DeviceMessage| -> bool {
         match frames.try_send(message) {
@@ -541,7 +596,7 @@ fn device_thread(commands: &Receiver<DeviceCommand>, link: &DeviceLink) {
                     let mut started = src.device().start(AcqMode::Continuous);
                     // 멈춰 있는 동안 끊겼으면 다시 연결하고 시작한다
                     if matches!(started, Err(DeviceError::Disconnected(_)))
-                        && let Source::Tcp(tcp) = src
+                        && let Source::Link(tcp) = src
                     {
                         started = tcp
                             .recover(RECONNECT_ATTEMPTS, link.reconnect_wait)
@@ -553,7 +608,7 @@ fn device_thread(commands: &Receiver<DeviceCommand>, link: &DeviceLink) {
                 (DeviceCommand::Pause, src) => {
                     playing = false;
                     // 장치가 계속 보내지 않게 한다. 끊겨 있으면 다음에 시작할 때 다시 연결한다.
-                    if let Some(Source::Tcp(tcp)) = src {
+                    if let Some(Source::Link(tcp)) = src {
                         let _ = tcp.stop();
                     }
                     Ok(())
@@ -614,7 +669,15 @@ fn device_thread(commands: &Receiver<DeviceCommand>, link: &DeviceLink) {
                 {
                     return;
                 }
-                if let Source::Tcp(tcp) = src
+                if src.is_live() && health_asked.is_none_or(|at| at.elapsed() >= HEALTH_INTERVAL) {
+                    health_asked = Some(Instant::now());
+                    if let Ok(health) = src.device().health()
+                        && link.notes.send(DeviceNote::Health(health)).is_err()
+                    {
+                        return;
+                    }
+                }
+                if let Source::Link(tcp) = src
                     && tcp.stats() != stats
                 {
                     stats = tcp.stats();
@@ -627,8 +690,8 @@ fn device_thread(commands: &Receiver<DeviceCommand>, link: &DeviceLink) {
             Err(DeviceError::Timeout) => continue,
             // 연결이 끊기면 세 번까지 다시 연결한다(DEV-06). 그때까지 받은 프레임은 이미
             // 저장 스레드로 갔다.
-            Err(DeviceError::Disconnected(reason)) if matches!(src, Source::Tcp(_)) => {
-                let Source::Tcp(tcp) = src else {
+            Err(DeviceError::Disconnected(reason)) if matches!(src, Source::Link(_)) => {
+                let Source::Link(tcp) = src else {
                     continue;
                 };
                 let lost = DeviceNote::Link(LinkState::Lost(reason));
@@ -692,6 +755,12 @@ struct Processing {
     live: Option<Live>,
     /// 격자 스캔과 합성 볼륨
     map: Option<mapping::MapSession>,
+    /// 실시간 측정의 프로젝트 정보. 프로젝트로 저장할 때 쓴다.
+    live_info: ProjectInfo,
+    /// 실시간 측정의 장치 모델과 펌웨어 버전
+    live_device: String,
+    /// 전체 파형 모아 보기의 송신 소자
+    gather: Option<u16>,
     params: ProcessingParams,
     acquisition: AcquisitionParams,
     selected: usize,
@@ -750,6 +819,9 @@ impl Processing {
             project: None,
             live: None,
             map: None,
+            live_info: ProjectInfo::default(),
+            live_device: String::new(),
+            gather: None,
             params: ProcessingParams::default(),
             acquisition: AcquisitionParams::default(),
             selected: 0,
@@ -823,6 +895,7 @@ impl Processing {
     fn on_note(&mut self, note: DeviceNote) {
         match note {
             DeviceNote::Stats(stats) => self.emit(Event::LinkStats(stats)),
+            DeviceNote::Health(health) => self.emit(Event::Health(health)),
             DeviceNote::Link(state) => {
                 let gave_up = matches!(state, LinkState::GaveUp(_));
                 self.emit(Event::Link(state));
@@ -890,6 +963,9 @@ impl Processing {
                 self.start_rebuild();
             }
             Command::CalibrateTwoThickness(references) => self.calibrate(references),
+            Command::CalibrateOneThickness(index, thickness) => {
+                self.calibrate_one(index, thickness)
+            }
             Command::SetProcessing(params) => {
                 self.params = params;
                 self.recompute();
@@ -903,6 +979,30 @@ impl Processing {
             Command::MapDelete { col, row } => self.map_delete(col, row),
             Command::SetCompound(compound) => self.set_compound(compound),
             Command::CancelRebuild => self.cancel_rebuild(),
+            Command::AutoCalibrate => self.auto_calibrate(),
+            Command::AddAnnotation(note) => self.edit_annotations(|notes| notes.push(*note)),
+            Command::UpdateAnnotation { index, kind, note } => self.edit_annotations(|notes| {
+                if let Some(found) = notes.get_mut(index) {
+                    found.kind = kind;
+                    found.note = note;
+                }
+            }),
+            Command::DeleteAnnotation(index) => self.edit_annotations(|notes| {
+                if index < notes.len() {
+                    notes.remove(index);
+                }
+            }),
+            Command::SetGather(tx) => {
+                self.gather = tx;
+                self.emit_current_gather();
+            }
+            Command::SetProjectInfo(info) => {
+                match &mut self.project {
+                    Some(project) => project.info = info,
+                    None => self.live_info = info,
+                }
+                self.emit_details();
+            }
             Command::SetAcquisition(params) => {
                 self.acquisition = params;
                 self.tell_device(DeviceCommand::Configure(params));
@@ -1030,6 +1130,13 @@ impl Processing {
         self.recompute();
         self.show_selected();
         self.emit_playback(false);
+        let notes = self
+            .project
+            .as_ref()
+            .map(|p| p.annotations.clone())
+            .unwrap_or_default();
+        self.emit(Event::Annotations(notes));
+        self.emit_details();
         self.open_maps();
     }
 
@@ -1052,6 +1159,7 @@ impl Processing {
             limits: info.limits,
             acquisition: self.acquisition,
         });
+        self.emit_details();
         self.emit_calibrated();
         self.emit_playback(false);
     }
@@ -1074,6 +1182,8 @@ impl Processing {
             geometry: Box::new(info.geometry.clone()),
             name: info.model.clone(),
         });
+        // 장치를 알리는 일(Simulating, Connected) 뒤에 프로젝트 정보를 알린다
+        self.live_device = format!("{} · {}", info.model, info.firmware);
     }
 
     fn stop_recording(&mut self) {
@@ -1082,19 +1192,21 @@ impl Processing {
         }
     }
 
-    /// TCP 장치에 연결한다(DEV-04). 응답이 없으면 몇 초 기다린 뒤 실패한다.
+    /// TCP 장치(DEV-04)나 직렬 장치(DEV-05)에 연결한다. `COM3`, `/dev/ttyACM0`처럼 적으면
+    /// 직렬이다. 응답이 없으면 몇 초 기다린 뒤 실패한다.
     fn connect(&mut self, address: &str) {
-        let mut device = match TcpDevice::connect(address) {
+        let mut device = match LinkDevice::connect(address) {
             Ok(device) => device,
             Err(reason) => return self.fail(format!("{address}: {reason}")),
         };
+        let address = &device.address();
         let info = device.info().clone();
         self.acquisition = info.limits.clamp(&self.acquisition);
         if let Err(reason) = device.configure(&self.acquisition) {
             return self.fail(reason);
         }
         self.begin_live(&info);
-        self.tell_device(DeviceCommand::Load(Box::new(Source::Tcp(device))));
+        self.tell_device(DeviceCommand::Load(Box::new(Source::Link(device))));
         self.emit(Event::Connected {
             address: address.to_owned(),
             model: info.model,
@@ -1102,6 +1214,7 @@ impl Processing {
             limits: info.limits,
             acquisition: self.acquisition,
         });
+        self.emit_details();
         self.emit_calibrated();
         self.emit_playback(false);
     }
@@ -1132,7 +1245,10 @@ impl Processing {
     fn save(&mut self, path: &Path) {
         if self.live.is_some() {
             // 측정 중에 저장한 스캔은 저장 스레드가 작업 폴더에서 묶는다
-            self.tell_store(StoreCommand::Pack(path.to_owned()));
+            self.tell_store(StoreCommand::Pack {
+                path: path.to_owned(),
+                info: self.live_info.clone(),
+            });
             return self.redefine_map_for_store();
         }
         let Some(project) = &self.project else {
@@ -1174,9 +1290,34 @@ impl Processing {
             return;
         }
         self.emit_calibrated();
+        self.emit_details();
         self.recompute();
         self.show_selected();
         self.reprocess_live();
+    }
+
+    /// 프로젝트 정보와 교정 기록을 화면에 알린다.
+    fn emit_details(&mut self) {
+        let details = match (&self.project, &self.live) {
+            (Some(project), _) => ProjectDetails {
+                info: project.info.clone(),
+                calibrations: project.calibrations.clone(),
+                scans: project
+                    .scans
+                    .iter()
+                    .map(|scan| (scan.label.clone(), scan.calibration))
+                    .collect(),
+                device: None,
+            },
+            (None, Some(live)) => ProjectDetails {
+                info: self.live_info.clone(),
+                calibrations: vec![live.record],
+                scans: Vec::new(),
+                device: Some(self.live_device.clone()),
+            },
+            (None, None) => ProjectDetails::default(),
+        };
+        self.emit(Event::Details(Arc::new(details)));
     }
 
     /// 모든 스캔의 판독을 다시 계산한다. 스캔마다 자기가 가리키는 교정을 쓴다.
@@ -1253,6 +1394,124 @@ impl Processing {
             Ok(view) => self.emit(Event::Trace(Arc::new(view))),
             Err(reason) => self.fail(reason),
         }
+        self.show_selected_volume();
+        self.emit_current_gather();
+    }
+
+    /// 모아 보기를 켰으면 프레임 하나의 모아 보기를 화면에 보낸다(UI-12).
+    fn emit_gather(&mut self, raw: &RawFrame, geometry: &ProbeGeometry) {
+        /// 소자 하나에 그리는 점의 수
+        const POINTS: usize = 240;
+        let Some(tx) = self.gather else {
+            return;
+        };
+        if raw.n_pairs() < 2 {
+            return;
+        }
+        let tx = tx.min(geometry.elements().len().saturating_sub(1) as u16);
+        if let Some(gather) =
+            contomo_dsp::common_source_gather(raw, geometry, tx, &self.params.band(), POINTS)
+        {
+            self.emit(Event::Gather(Arc::new(gather)));
+        }
+    }
+
+    /// 지금 보고 있는 프레임(실시간의 마지막 프레임이나 고른 스캔)의 모아 보기를 보낸다.
+    fn emit_current_gather(&mut self) {
+        if self.gather.is_none() {
+            return;
+        }
+        let current = match (&self.live, &self.project) {
+            (Some(live), _) => live
+                .raw
+                .as_ref()
+                .map(|raw| (RawFrame::clone(raw), live.geometry.clone())),
+            (None, Some(project)) => project
+                .scans
+                .get(self.selected)
+                .map(|scan| (scan.frame.clone(), scan.geometry.clone())),
+            (None, None) => None,
+        };
+        if let Some((raw, geometry)) = current {
+            self.emit_gather(&raw, &geometry);
+        }
+    }
+
+    /// 고른 스캔이 어레이로 잰 것이면 볼륨을 재구성해 화면에 보낸다. 교정이나 처리 조건을
+    /// 바꾸면 다시 불려 재처리한 결과가 나온다(UI-09).
+    fn show_selected_volume(&mut self) {
+        let calibration = self.current_calibration();
+        let Some((frame, geometry)) = self
+            .project
+            .as_ref()
+            .and_then(|p| p.scans.get(self.selected))
+            .filter(|scan| scan.frame.n_pairs() > 1)
+            .map(|scan| (scan.frame.clone(), scan.geometry.clone()))
+        else {
+            return;
+        };
+        let started = Instant::now();
+        match self.cell_volume(&frame, &geometry, &calibration) {
+            Ok(volume) => {
+                let map = thickness_map(&volume, &VolumeThicknessParams::default());
+                self.emit(Event::Volume(Arc::new(VolumeView {
+                    seq: self.selected as u64,
+                    volume,
+                    map,
+                    calibration,
+                    on_gpu: matches!(self.gpu, Gpu::Ready(_)),
+                    preprocess_ms: 0.0,
+                    recon_ms: started.elapsed().as_secs_f32() * 1e3,
+                })));
+            }
+            Err(reason) => self.fail(reason),
+        }
+    }
+
+    /// 고른 어레이 스캔의 교정을 표면 직접파로 다시 구한다. 잔차가 크면 값을 쓰지 않는다.
+    fn auto_calibrate(&mut self) {
+        let Some((frame, geometry)) = self
+            .project
+            .as_ref()
+            .and_then(|p| p.scans.get(self.selected))
+            .filter(|scan| scan.frame.n_pairs() > 1)
+            .map(|scan| (scan.frame.clone(), scan.geometry.clone()))
+        else {
+            return self.fail("자동 교정은 어레이로 잰 스캔에서만 한다. 스캔을 고른 뒤 다시 한다");
+        };
+        let plain = FrameParams {
+            band: self.params.band(),
+            direct_mute: None,
+        };
+        let found = preprocess_frame(&frame, &geometry, &plain)
+            .map_err(|e| e.to_string())
+            .and_then(|analytic| {
+                calibrate_surface_wave(&analytic, &geometry, &SurfaceWaveParams::default())
+                    .map_err(|e| e.to_string())
+            });
+        match found {
+            Ok(calibration) => {
+                self.set_calibration(calibration);
+                self.start_rebuild();
+            }
+            Err(reason) => self.fail(format!("자동 교정이 값을 내지 못했다: {reason}")),
+        }
+    }
+
+    /// 프로젝트의 주석을 고치고 화면에 알린다.
+    fn edit_annotations(&mut self, edit: impl FnOnce(&mut Vec<Annotation>)) {
+        let Some(project) = &mut self.project else {
+            return self.fail("주석은 연 프로젝트에 붙인다. 측정을 프로젝트로 저장한 뒤 연다");
+        };
+        let before = project.annotations.clone();
+        edit(&mut project.annotations);
+        // 없는 스캔이나 맵에 붙인 주석은 받지 않는다
+        if let Err(reason) = project.validate() {
+            project.annotations = before;
+            return self.fail(reason);
+        }
+        let notes = project.annotations.clone();
+        self.emit(Event::Annotations(notes));
     }
 
     fn on_device(&mut self, message: DeviceMessage) {
@@ -1292,6 +1551,21 @@ impl Processing {
         }
     }
 
+    /// 소자별 신호 수준을 구해 화면에 보낸다(DEV-07).
+    fn emit_elements(&mut self, raw: &RawFrame, geometry: &ProbeGeometry) {
+        if let Some(levels) = element_levels(raw, geometry) {
+            let positions = geometry
+                .elements()
+                .iter()
+                .map(|e| (e.position.x, e.position.y))
+                .collect();
+            self.emit(Event::Elements(Arc::new(ElementStatus {
+                positions,
+                levels,
+            })));
+        }
+    }
+
     /// 조건이 바뀌었을 때 마지막 프레임을 다시 처리한다(PRC-07).
     fn reprocess_live(&mut self) {
         if let Some(raw) = self.live.as_ref().and_then(|l| l.raw.clone()) {
@@ -1313,6 +1587,8 @@ impl Processing {
         if raw.n_pairs() == 1 {
             return self.process_live_pair(raw, &geometry);
         }
+        self.emit_elements(raw, &geometry);
+        self.emit_gather(raw, &geometry);
         let started = Instant::now();
         let plain = FrameParams {
             band: self.params.band(),
@@ -1455,48 +1731,69 @@ impl Processing {
         Ok(())
     }
 
-    /// 두 스캔의 저면 에코 시각으로 두 두께 교정을 한다(CAL-02).
-    fn calibrate(&mut self, references: [(usize, Meters); 2]) {
+    /// 저장한 스캔 하나의 저면 에코 시각을 찾아 기준점으로 만든다. 탐촉자 간격의 절반도
+    /// 함께 돌려준다.
+    fn reference_of(
+        &self,
+        index: usize,
+        thickness: Meters,
+    ) -> Result<(ThicknessReference, Meters), String> {
         let Some(project) = &self.project else {
-            return self.fail("두 두께 교정은 저장한 스캔으로 한다");
+            return Err("교정은 저장한 스캔으로 한다".to_owned());
+        };
+        let Some(scan) = project.scans.get(index) else {
+            return Err(format!("스캔 {}이 없다", index + 1));
         };
         let band = self.params.band();
-        let dead_time = self.params.dead_time;
-        let mut found = Vec::with_capacity(2);
-        for (index, thickness) in references {
-            let Some(scan) = project.scans.get(index) else {
-                return self.fail(format!("스캔 {}이 없다", index + 1));
-            };
-            let echo = scan
-                .frame
-                .pair(0)
-                .ok_or_else(|| "파형이 없다".to_owned())
-                .and_then(|raw| {
-                    let mut pre = Preprocessor::new(raw.len(), scan.frame.sample_rate(), &band)
-                        .map_err(|e| e.to_string())?;
-                    let envelope = pre.process(raw).map_err(|e| e.to_string())?.envelope();
-                    // 영점 시간을 아직 모르므로 표본 0번에서 불감대만큼 지난 뒤부터 찾는다
-                    find_echo(
-                        &envelope,
-                        scan.frame.sample_rate(),
-                        Seconds::ZERO,
-                        dead_time,
-                    )
-                    .ok_or_else(|| "불감대 뒤에 에코가 없다".to_owned())
-                });
-            match echo {
-                Ok(echo) => found.push((
-                    ThicknessReference {
-                        thickness,
-                        echo_time: echo.time,
-                    },
-                    half_spacing_of(scan),
-                )),
-                Err(reason) => return self.fail(format!("{}: {reason}", scan.label)),
-            }
+        let echo = scan
+            .frame
+            .pair(0)
+            .ok_or_else(|| "파형이 없다".to_owned())
+            .and_then(|raw| {
+                let mut pre = Preprocessor::new(raw.len(), scan.frame.sample_rate(), &band)
+                    .map_err(|e| e.to_string())?;
+                let envelope = pre.process(raw).map_err(|e| e.to_string())?.envelope();
+                // 영점 시간을 모르는 것으로 보고 표본 0번에서 불감대만큼 지난 뒤부터 찾는다
+                find_echo(
+                    &envelope,
+                    scan.frame.sample_rate(),
+                    Seconds::ZERO,
+                    self.params.dead_time,
+                )
+                .ok_or_else(|| "불감대 뒤에 에코가 없다".to_owned())
+            })
+            .map_err(|reason| format!("{}: {reason}", scan.label))?;
+        Ok((
+            ThicknessReference {
+                thickness,
+                echo_time: echo.time,
+            },
+            half_spacing_of(scan),
+        ))
+    }
+
+    /// 두 스캔의 저면 에코 시각으로 두 두께 교정을 한다(CAL-02).
+    fn calibrate(&mut self, references: [(usize, Meters); 2]) {
+        let found = references.map(|(index, thickness)| self.reference_of(index, thickness));
+        let [first, second] = match found {
+            [Ok(first), Ok(second)] => [first, second],
+            [Err(reason), _] | [_, Err(reason)] => return self.fail(reason),
+        };
+        match calibrate_two_thickness([first.0, second.0], first.1) {
+            Ok(calibration) => self.set_calibration(calibration),
+            Err(reason) => self.fail(reason),
         }
-        let half_spacing = found[0].1;
-        match calibrate_two_thickness([found[0].0, found[1].0], half_spacing) {
+    }
+
+    /// 스캔 하나의 저면 에코 시각으로 음속만 구한다(CAL-05). 영점 시간은 지금 쓰는
+    /// 교정의 값을 그대로 둔다.
+    fn calibrate_one(&mut self, index: usize, thickness: Meters) {
+        let (reference, half_spacing) = match self.reference_of(index, thickness) {
+            Ok(found) => found,
+            Err(reason) => return self.fail(reason),
+        };
+        let zero_time = self.current_calibration().zero_time();
+        match calibrate_one_thickness(reference, zero_time, half_spacing) {
             Ok(calibration) => self.set_calibration(calibration),
             Err(reason) => self.fail(reason),
         }
@@ -1524,6 +1821,7 @@ fn load(path: &Path) -> Result<Project, String> {
                 calibrations: Vec::new(),
                 scans,
                 maps: Vec::new(),
+                annotations: Vec::new(),
             })
         }
         _ => Err(format!(

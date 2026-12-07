@@ -14,14 +14,33 @@ use egui_plot::{Axis, HLine, Legend, Line, Plot, PlotImage, PlotPoint, Span, VLi
 use crate::engine::{Backend, Command, LinkState};
 use crate::i18n::{Key, Lang, tr};
 use crate::slices::{Colormap, Smoothing};
-use crate::state::{Action, AppState, Density, DeviceKind, FontSource, LengthUnit, Status, Tab};
+use crate::state::{
+    Action, AppState, Density, DeviceKind, FontSource, LengthUnit, Status, Tab, ViewLayout,
+};
 use crate::storage::DiskState;
 
-/// 조정 패널의 폭[px]
+mod analysis;
 mod map;
+mod report;
 mod view3d;
 
+pub use report::{View, conditions, default_title, document};
+
+/// 조정 패널의 폭[px]
 const ADJUST_WIDTH: f32 = 360.0;
+
+/// 3D 뷰가 화면에 그려진 자리를 적어 두는 이름
+const VIEW3D_RECT: &str = "view3d";
+
+/// 뷰가 화면에 그려진 자리를 적어 둔다. 보고서 그림을 담을 때 이 자리를 오려 낸다.
+fn remember_rect(ctx: &egui::Context, name: &str, rect: egui::Rect) {
+    ctx.data_mut(|data| data.insert_temp(egui::Id::unique(("view-rect", name)), rect));
+}
+
+/// 적어 둔 자리. 그 뷰를 이번에 그리지 않았어도 앞에 그린 자리가 남아 있을 수 있다.
+fn recall_rect(ctx: &egui::Context, name: &str) -> Option<egui::Rect> {
+    ctx.data(|data| data.get_temp(egui::Id::unique(("view-rect", name))))
+}
 
 /// 화면 밀도를 egui 스타일에 반영한다. 이미 맞으면 아무것도 하지 않는다.
 pub fn apply_density(ctx: &egui::Context, density: Density) {
@@ -64,6 +83,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState) {
     egui::Panel::top("readout").show(ui, |ui| match state.tab {
         Tab::Live => live_readout(ui, state, lang),
         Tab::Map => map::readout(ui, state, lang),
+        Tab::Analysis => analysis::readout(ui, state, lang),
         _ => readout(ui, state, lang),
     });
     egui::Panel::bottom("status").show(ui, |ui| status(ui, state, lang));
@@ -73,7 +93,10 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState) {
             egui::Panel::right("adjust")
                 .exact_size(ADJUST_WIDTH)
                 .show(ui, |ui| {
+                    // 화면마다 스크롤 자리를 따로 둔다. 같이 쓰면 다른 화면에서 내린 만큼
+                    // 내려간 채로 열린다.
                     egui::ScrollArea::vertical()
+                        .id_salt(("adjust", state.tab))
                         .auto_shrink(false)
                         .show(ui, |ui| body(ui, state, lang));
                 });
@@ -99,9 +122,8 @@ pub fn draw(ui: &mut egui::Ui, state: &mut AppState) {
             egui::CentralPanel::default().show(ui, |ui| map::views(ui, state, lang));
         }
         Tab::Analysis => {
-            egui::CentralPanel::default().show(ui, |ui| {
-                ui.centered_and_justified(|ui| ui.label(tr(lang, Key::LaterAnalysis)));
-            });
+            side(ui, state, analysis::adjust);
+            egui::CentralPanel::default().show(ui, |ui| analysis::views(ui, state, lang));
         }
     }
 }
@@ -290,6 +312,11 @@ fn status(ui: &mut egui::Ui, state: &AppState, lang: Lang) {
         if state.backend == Some(Backend::Cpu) {
             ui.separator();
             ui.colored_label(warn, tr(lang, Key::BackendCpu));
+        }
+        // 접촉이 나쁜 소자(DEV-07)
+        if let Some(weak) = weak_elements_text(state, lang) {
+            ui.separator();
+            ui.colored_label(warn, weak);
         }
         // 장치와의 연결(DEV-06)
         match &state.link {
@@ -499,6 +526,7 @@ fn calibration_rows(ui: &mut egui::Ui, state: &mut AppState, lang: Lang, locked:
         let method = match record.calibration.method() {
             CalibrationMethod::Manual => tr(lang, Key::MethodManual).to_owned(),
             CalibrationMethod::TwoThickness { .. } => tr(lang, Key::MethodTwoThickness).to_owned(),
+            CalibrationMethod::OneThickness { .. } => tr(lang, Key::MethodOneThickness).to_owned(),
             CalibrationMethod::SurfaceWave { residual, .. } => format!(
                 "{} · {} {}",
                 tr(lang, Key::MethodSurfaceWave),
@@ -594,6 +622,15 @@ fn adjust(ui: &mut egui::Ui, state: &mut AppState, lang: Lang) {
     {
         state.request_two_thickness();
     }
+    // 한 두께 교정(CAL-05): 영점 시간을 둔 채 기준 A로 음속만 구한다
+    let one_ready = state.references[0].scan.is_some();
+    if ui
+        .add_enabled(one_ready, egui::Button::new(tr(lang, Key::ComputeOne)))
+        .on_hover_text(tr(lang, Key::ComputeOneHint))
+        .clicked()
+    {
+        state.request_one_thickness();
+    }
 
     section(ui, tr(lang, Key::SecProcessing));
     let mut khz = state.processing.center.as_khz();
@@ -631,6 +668,34 @@ fn adjust(ui: &mut egui::Ui, state: &mut AppState, lang: Lang) {
         state.processing.center = Hertz::from_khz(khz);
         state.processing.dead_time = Seconds::from_micros(dead_us);
         state.commit_processing();
+    }
+
+    // 전체 파형 모아 보기(UI-12): 송신 소자 하나와 모든 수신 소자
+    section(ui, tr(lang, Key::SecGather));
+    let mut on = state.gather.on;
+    let mut tx = f64::from(state.gather.tx) + 1.0;
+    let count = state
+        .gather
+        .shown
+        .as_ref()
+        .map(|g| g.traces.len())
+        .or_else(|| state.elements.as_ref().map(|e| e.positions.len()))
+        .unwrap_or(32)
+        .max(1) as f64;
+    let mut changed = ui.checkbox(&mut on, tr(lang, Key::GatherOn)).changed();
+    ui.add_enabled_ui(on, |ui| {
+        changed |= stepper(
+            ui,
+            tr(lang, Key::GatherTx),
+            &mut tx,
+            1.0,
+            1.0..=count,
+            0,
+            "",
+        );
+    });
+    if changed {
+        state.set_gather(on, (tx as u16).saturating_sub(1));
     }
 
     section(ui, tr(lang, Key::SecDisplay));
@@ -827,13 +892,112 @@ fn live_adjust(ui: &mut egui::Ui, state: &mut AppState, lang: Lang) {
         }
     });
 
-    // --- 다시 계산하는 항목 ---
+    device_status(ui, state, lang);
+    processing_rows(ui, state, lang, true);
+    view3d::rows(ui, state, lang);
+    display_rows(ui, state, lang);
+}
+
+/// 신호가 약한 소자가 있으면 그 번호(1부터)를 적은 글
+fn weak_elements_text(state: &AppState, lang: Lang) -> Option<String> {
+    let weak = state.elements.as_ref()?.levels.weak_elements();
+    if weak.is_empty() {
+        return None;
+    }
+    let numbers: Vec<String> = weak.iter().map(|index| (index + 1).to_string()).collect();
+    Some(format!(
+        "{}: {}. {}",
+        tr(lang, Key::ElementsWeak),
+        numbers.join(", "),
+        tr(lang, Key::ElementsHint)
+    ))
+}
+
+/// 장치 상태(DEV-07): 배터리와 온도, 소자별 신호 수준을 색으로 보인 배열 그림
+fn device_status(ui: &mut egui::Ui, state: &AppState, lang: Lang) {
+    if state.health.is_none() && state.elements.is_none() {
+        return;
+    }
+    section(ui, tr(lang, Key::SecDeviceStatus));
+    if let Some(health) = state.health {
+        let none = tr(lang, Key::NoValue).to_owned();
+        let battery = health
+            .battery_percent
+            .map_or(none.clone(), |v| format!("{v:.0} %"));
+        let temperature = health.temperature_c.map_or(none, |v| format!("{v:.0} °C"));
+        value_row(ui, tr(lang, Key::Battery), &battery);
+        value_row(ui, tr(lang, Key::Temperature), &temperature);
+    }
+    let Some(status) = &state.elements else {
+        return;
+    };
+    // 배열 그림: 소자를 제자리에 점으로 찍는다. 약한 소자는 경고색으로 크게 그린다.
+    let bounds =
+        status
+            .positions
+            .iter()
+            .fold([f64::MAX, f64::MIN, f64::MAX, f64::MIN], |b, (x, y)| {
+                [
+                    b[0].min(x.as_mm()),
+                    b[1].max(x.as_mm()),
+                    b[2].min(y.as_mm()),
+                    b[3].max(y.as_mm()),
+                ]
+            });
+    let (span_x, span_y) = (
+        (bounds[1] - bounds[0]).max(1.0),
+        (bounds[3] - bounds[2]).max(1.0),
+    );
+    let width = ui.available_width();
+    let margin = 14.0f32;
+    let scale = (f64::from(width - 2.0 * margin) / span_x).min(4.0);
+    let height = (span_y * scale) as f32 + 2.0 * margin;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Image, true, tr(lang, Key::ArrayDiagram))
+    });
+    let painter = ui.painter_at(rect);
+    let (ok, bad) = (
+        egui::Color32::from_rgb(90, 190, 120),
+        ui.visuals().warn_fg_color,
+    );
+    let left = rect.center().x - (span_x * scale) as f32 / 2.0;
+    for (index, (x, y)) in status.positions.iter().enumerate() {
+        let at = egui::pos2(
+            left + ((x.as_mm() - bounds[0]) * scale) as f32,
+            rect.top() + margin + ((y.as_mm() - bounds[2]) * scale) as f32,
+        );
+        if status.levels.weak.get(index).copied().unwrap_or(false) {
+            painter.circle_filled(at, 7.0, bad);
+            painter.text(
+                at,
+                egui::Align2::CENTER_CENTER,
+                (index + 1).to_string(),
+                egui::FontId::proportional(9.0),
+                egui::Color32::BLACK,
+            );
+        } else {
+            painter.circle_filled(at, 4.0, ok);
+        }
+    }
+    match weak_elements_text(state, lang) {
+        Some(text) => ui.colored_label(bad, text),
+        None => ui.small(tr(lang, Key::ElementsOk)),
+    };
+}
+
+/// 다시 계산하는 항목: 교정, 필터, 표면파 억제, 복셀 크기. 실시간 화면과 분석 화면이 같이
+/// 쓴다. `auto`면 프레임마다 하는 음속 자동 교정의 켬·끔을 보인다.
+fn processing_rows(ui: &mut egui::Ui, state: &mut AppState, lang: Lang, auto: bool) {
     section(ui, tr(lang, Key::SecProcessing));
     let mut p = state.processing;
-    let mut changed = ui
-        .checkbox(&mut p.auto_velocity, tr(lang, Key::ProcAutoVelocity))
-        .changed();
-    calibration_rows(ui, state, lang, p.auto_velocity);
+    let mut changed = false;
+    if auto {
+        changed = ui
+            .checkbox(&mut p.auto_velocity, tr(lang, Key::ProcAutoVelocity))
+            .changed();
+    }
+    calibration_rows(ui, state, lang, auto && p.auto_velocity);
     let mut bandwidth = p.bandwidth.as_khz();
     changed |= stepper(
         ui,
@@ -859,9 +1023,6 @@ fn live_adjust(ui: &mut egui::Ui, state: &mut AppState, lang: Lang) {
         state.processing = p;
         state.commit_processing();
     }
-
-    view3d::rows(ui, state, lang);
-    display_rows(ui, state, lang);
 }
 
 /// 표시만 바꾸는 항목. 실시간 화면과 맵 화면이 같이 쓴다.
@@ -921,6 +1082,17 @@ fn display_rows(ui: &mut egui::Ui, state: &mut AppState, lang: Lang) {
     }
 }
 
+/// 단면에서 고른 자리
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Pick {
+    /// 가로와 세로의 좌표[mm]
+    at: (f64, f64),
+    /// 끌지 않고 눌렀다 뗀 것인가
+    clicked: bool,
+    /// 길게 누른 것인가
+    long_pressed: bool,
+}
+
 /// 단면 하나를 그리고, 누르거나 끈 자리의 좌표를 돌려준다.
 ///
 /// `extent`는 가로와 세로의 범위[mm]다. `depth_down`이면 세로가 깊이여서 아래로 커진다.
@@ -935,6 +1107,34 @@ fn plane_view(
     depth_down: bool,
     size: egui::Vec2,
 ) -> Option<(f64, f64)> {
+    plane_view_with(
+        ui,
+        title,
+        labels,
+        texture,
+        extent,
+        cursor,
+        depth_down,
+        size,
+        &|_, _| {},
+    )
+    .map(|pick| pick.at)
+}
+
+/// [`plane_view`]에 그림 위에 겹쳐 그리는 것을 더한 것이다. `overlay`는 플롯과 세로축의
+/// 부호(깊이 단면이면 −1)를 받는다. 세로 좌표에 그 부호를 곱해 그린다.
+#[expect(clippy::too_many_arguments)]
+fn plane_view_with(
+    ui: &mut egui::Ui,
+    title: &str,
+    labels: (&str, &str),
+    texture: egui::TextureId,
+    extent: [(f64, f64); 2],
+    cursor: (f64, f64),
+    depth_down: bool,
+    size: egui::Vec2,
+    overlay: &dyn Fn(&mut egui_plot::PlotUi<'_>, f64),
+) -> Option<Pick> {
     let [(u0, u1), (v0, v1)] = extent;
     // 깊이 단면은 세로축을 −깊이로 두어 측정면이 위에 오게 한다
     let sign = if depth_down { -1.0 } else { 1.0 };
@@ -948,7 +1148,7 @@ fn plane_view(
         ));
     }
     let mut picked = None;
-    ui.vertical(|ui| {
+    let drawn = ui.vertical(|ui| {
         ui.strong(title);
         Plot::new(title)
             .width(size.x)
@@ -973,16 +1173,103 @@ fn plane_view(
                 let line = egui::Color32::from_rgb(90, 170, 255);
                 plot.vline(VLine::new("", cursor.0).color(line));
                 plot.hline(HLine::new("", sign * cursor.1).color(line));
+                overlay(plot, sign);
                 let response = plot.response();
-                if response.clicked() || response.dragged() {
-                    picked = plot.pointer_coordinate().map(|p| (p.x, sign * p.y));
+                let (clicked, long_pressed) = (response.clicked(), response.long_touched());
+                if clicked || long_pressed || response.dragged() {
+                    picked = plot.pointer_coordinate().map(|p| Pick {
+                        at: (p.x, sign * p.y),
+                        clicked,
+                        long_pressed,
+                    });
                 }
             });
     });
+    remember_rect(ui.ctx(), title, drawn.response.rect);
     picked
 }
 
 /// 실시간 화면의 뷰 영역: B, D, C 단면과 연동 커서(UI-05)
+/// 단면 셋과 3D 뷰의 자리(UI-11)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ViewRects {
+    pub b: egui::Rect,
+    pub d: egui::Rect,
+    pub c: egui::Rect,
+    /// 3D 뷰. 단면만 보는 배치에서는 없다.
+    pub v3d: Option<egui::Rect>,
+}
+
+/// 배치에 따라 `area`를 나눈다. `gap`은 뷰 사이의 간격이다.
+pub(crate) fn view_rects(layout: ViewLayout, area: egui::Rect, gap: f32) -> ViewRects {
+    let (w, h) = (area.width(), area.height());
+    let at = |x: f32, y: f32, width: f32, height: f32| {
+        egui::Rect::from_min_size(
+            area.min + egui::vec2(x, y),
+            egui::vec2(width.max(1.0), height.max(1.0)),
+        )
+    };
+    match layout {
+        ViewLayout::Standard => {
+            let [wb, wd, wr] = [0.36, 0.22, 0.42].map(|share| (w - 2.0 * gap) * share);
+            let right = wb + wd + 2.0 * gap;
+            let upper = (h - gap) * 0.40;
+            ViewRects {
+                b: at(0.0, 0.0, wb, h),
+                d: at(wb + gap, 0.0, wd, h),
+                c: at(right, 0.0, wr, upper),
+                v3d: Some(at(right, upper + gap, wr, h - gap - upper)),
+            }
+        }
+        ViewLayout::Large3d => {
+            // B와 D는 깊이 방향으로 길어서 오른쪽 칸의 위에 나란히 두고, C를 그 아래에 둔다
+            let left = (w - gap) * 0.55;
+            let right = w - gap - left;
+            let x = left + gap;
+            let upper = (h - gap) * 0.62;
+            let wb = (right - gap) * 0.6;
+            ViewRects {
+                b: at(x, 0.0, wb, upper),
+                d: at(x + wb + gap, 0.0, right - gap - wb, upper),
+                c: at(x, upper + gap, right, h - gap - upper),
+                v3d: Some(at(0.0, 0.0, left, h)),
+            }
+        }
+        ViewLayout::SlicesOnly => {
+            let [wb, wd, wc] = [0.40, 0.25, 0.35].map(|share| (w - 2.0 * gap) * share);
+            ViewRects {
+                b: at(0.0, 0.0, wb, h),
+                d: at(wb + gap, 0.0, wd, h),
+                c: at(wb + wd + 2.0 * gap, 0.0, wc, h),
+                v3d: None,
+            }
+        }
+    }
+}
+
+/// `rect` 안에 그린다.
+pub(crate) fn in_rect<R>(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), add)
+        .inner
+}
+
+/// 3D 뷰를 `rect`에 그린다. 자리가 없으면 3D를 그리지 않게 한다.
+pub(crate) fn show_3d_in(
+    ui: &mut egui::Ui,
+    state: &mut AppState,
+    lang: Lang,
+    rect: Option<egui::Rect>,
+) {
+    match rect {
+        Some(rect) => in_rect(ui, rect, |ui| view3d::show(ui, state, lang, rect.size())),
+        None => state.view3d.wanted = [0, 0],
+    }
+}
+
 fn live_views(ui: &mut egui::Ui, state: &mut AppState, lang: Lang) {
     let Some(view) = state.live.volume.clone() else {
         ui.centered_and_justified(|ui| ui.label(tr(lang, Key::StatusNoVolume)));
@@ -1031,12 +1318,11 @@ fn live_views(ui: &mut egui::Ui, state: &mut AppState, lang: Lang) {
     let axis_y = tr(lang, Key::AxisY);
     let axis_z = tr(lang, Key::AxisDepth);
 
-    let total = ui.available_size();
-    let gap = ui.spacing().item_spacing.x;
-    let widths = [0.36, 0.22, 0.42].map(|share| (total.x - 2.0 * gap) * share);
+    let area = ui.available_rect_before_wrap();
+    let rects = view_rects(state.settings.layout, area, ui.spacing().item_spacing.x);
     let mut picked: [Option<(f64, f64)>; 3] = [None; 3];
-    ui.horizontal(|ui| {
-        picked[0] = plane_view(
+    picked[0] = in_rect(ui, rects.b, |ui| {
+        plane_view(
             ui,
             tr(lang, Key::ViewB),
             (axis_x, axis_z),
@@ -1044,9 +1330,11 @@ fn live_views(ui: &mut egui::Ui, state: &mut AppState, lang: Lang) {
             [x, z],
             (cx, cz),
             true,
-            egui::vec2(widths[0], total.y),
-        );
-        picked[2] = plane_view(
+            rects.b.size(),
+        )
+    });
+    picked[2] = in_rect(ui, rects.d, |ui| {
+        plane_view(
             ui,
             tr(lang, Key::ViewD),
             (axis_y, axis_z),
@@ -1054,25 +1342,23 @@ fn live_views(ui: &mut egui::Ui, state: &mut AppState, lang: Lang) {
             [y, z],
             (cy, cz),
             true,
-            egui::vec2(widths[1], total.y),
-        );
-        // 오른쪽 칸은 위에 C-스캔, 아래에 3D 뷰를 둔다
-        ui.vertical(|ui| {
-            let room = total.y - ui.spacing().item_spacing.y;
-            let upper = egui::vec2(widths[2], room * 0.40);
-            picked[1] = plane_view(
-                ui,
-                tr(lang, Key::ViewC),
-                (axis_x, axis_y),
-                tex_c,
-                [x, y],
-                (cx, cy),
-                false,
-                upper,
-            );
-            view3d::show(ui, state, lang, egui::vec2(widths[2], room - upper.y));
-        });
+            rects.d.size(),
+        )
     });
+    picked[1] = in_rect(ui, rects.c, |ui| {
+        plane_view(
+            ui,
+            tr(lang, Key::ViewC),
+            (axis_x, axis_y),
+            tex_c,
+            [x, y],
+            (cx, cy),
+            false,
+            rects.c.size(),
+        )
+    });
+    show_3d_in(ui, state, lang, rects.v3d);
+    ui.advance_cursor_after_rect(area);
 
     // 한 뷰에서 고른 두 좌표로 커서를 옮긴다. 나머지 한 좌표는 그대로 둔다.
     let mut target = at;
@@ -1095,7 +1381,102 @@ fn live_views(ui: &mut egui::Ui, state: &mut AppState, lang: Lang) {
     }
 }
 
+/// 전체 파형 모아 보기(UI-12). 소자를 배열의 자리대로 늘어놓고, 칸마다 그 소자가 받은
+/// 파형을 같은 눈금으로 그린다. 위쪽이 +Y다.
+fn gather_view(ui: &mut egui::Ui, state: &AppState, lang: Lang) {
+    let Some(gather) = state.gather.shown.clone() else {
+        ui.centered_and_justified(|ui| ui.label(tr(lang, Key::GatherNone)));
+        return;
+    };
+    ui.label(format!(
+        "{} {} · {} {} · {:.0} µs",
+        tr(lang, Key::GatherTx),
+        gather.tx + 1,
+        tr(lang, Key::GatherCount),
+        gather.shown(),
+        gather.duration.as_micros()
+    ));
+    // 0.1 mm로 반올림한 좌표로 열과 행을 가린다
+    let key = |m: contomo_core::Meters| (m.as_mm() * 10.0).round() as i64;
+    let mut xs: Vec<i64> = gather.traces.iter().map(|t| key(t.x)).collect();
+    let mut ys: Vec<i64> = gather.traces.iter().map(|t| key(t.y)).collect();
+    xs.sort_unstable();
+    xs.dedup();
+    ys.sort_unstable_by(|a, b| b.cmp(a));
+    ys.dedup();
+    let room = ui.available_size().max(egui::vec2(64.0, 64.0));
+    let (rect, response) = ui.allocate_exact_size(room, egui::Sense::hover());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::Image,
+            true,
+            format!("{} {}", tr(lang, Key::GatherArea), gather.shown()),
+        )
+    });
+    let painter = ui.painter_at(rect);
+    let visuals = ui.visuals();
+    let (cols, rows) = (xs.len().max(1) as f32, ys.len().max(1) as f32);
+    let cell = egui::vec2(rect.width() / cols, rect.height() / rows);
+    let scale = if gather.peak > 0.0 { gather.peak } else { 1.0 };
+    let font = egui::FontId::proportional(11.0);
+    for trace in &gather.traces {
+        let col = xs.binary_search(&key(trace.x)).unwrap_or(0) as f32;
+        let row = ys.iter().position(|&y| y == key(trace.y)).unwrap_or(0) as f32;
+        let area =
+            egui::Rect::from_min_size(rect.min + egui::vec2(col * cell.x, row * cell.y), cell)
+                .shrink(2.0);
+        let is_tx = trace.element == gather.tx;
+        let fill = if is_tx {
+            visuals.selection.bg_fill.gamma_multiply(0.4)
+        } else {
+            visuals.extreme_bg_color
+        };
+        painter.rect_filled(area, 2.0, fill);
+        painter.rect_stroke(
+            area,
+            2.0,
+            visuals.widgets.noninteractive.bg_stroke,
+            egui::StrokeKind::Inside,
+        );
+        let name = if is_tx {
+            format!("{} · {}", trace.element + 1, tr(lang, Key::GatherSource))
+        } else {
+            (trace.element + 1).to_string()
+        };
+        painter.text(
+            area.left_top() + egui::vec2(3.0, 1.0),
+            egui::Align2::LEFT_TOP,
+            name,
+            font.clone(),
+            visuals.weak_text_color(),
+        );
+        let Some(samples) = &trace.samples else {
+            continue;
+        };
+        let n = samples.len().max(2) as f32 - 1.0;
+        let middle = area.center().y;
+        let half = area.height() * 0.45;
+        let points: Vec<egui::Pos2> = samples
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                egui::pos2(
+                    area.left() + area.width() * i as f32 / n,
+                    middle - half * (v / scale).clamp(-1.0, 1.0),
+                )
+            })
+            .collect();
+        painter.add(egui::Shape::line(
+            points,
+            egui::Stroke::new(1.0, visuals.text_color()),
+        ));
+    }
+}
+
 fn waveform(ui: &mut egui::Ui, state: &mut AppState, lang: Lang) {
+    if state.gather.on {
+        return gather_view(ui, state, lang);
+    }
     let Some(trace) = state.trace.clone() else {
         ui.centered_and_justified(|ui| ui.label(tr(lang, Key::StatusNoData)));
         return;
@@ -1183,11 +1564,11 @@ fn settings(ui: &mut egui::Ui, state: &mut AppState, lang: Lang) {
             }
         }
     });
-    // TCP 장치는 주소를 적고 연결한다(DEV-04)
+    // TCP 장치(DEV-04)와 직렬 장치(DEV-05)는 주소를 적고 연결한다. COM3, /dev/ttyACM0은 직렬이다
     ui.horizontal(|ui| {
         let _ = ui.radio(state.device == DeviceKind::Tcp, tr(lang, Key::DeviceTcp));
         let name = ui.label(tr(lang, Key::DeviceAddress));
-        ui.add(egui::TextEdit::singleline(&mut state.address_input).desired_width(180.0))
+        ui.add(egui::TextEdit::singleline(&mut state.address_input).desired_width(200.0))
             .labelled_by(name.id);
         if ui.button(tr(lang, Key::DeviceConnect)).clicked() {
             state.send(Command::Connect(state.address_input.trim().to_owned()));
@@ -1228,6 +1609,27 @@ fn settings(ui: &mut egui::Ui, state: &mut AppState, lang: Lang) {
         ));
     }
 
+    // 보고서의 첫 쪽에 들어가는 정보. 칸을 벗어나면 엔진에 보낸다.
+    section(ui, tr(lang, Key::SetProject));
+    let mut changed = false;
+    for (key, value) in [
+        (Key::ProjectName, &mut state.info_input.name),
+        (Key::ProjectStructure, &mut state.info_input.structure),
+        (Key::ProjectInspector, &mut state.info_input.inspector),
+        (Key::ProjectNote, &mut state.info_input.note),
+    ] {
+        ui.horizontal(|ui| {
+            let name = ui.label(tr(lang, key));
+            let edit = ui
+                .add(egui::TextEdit::singleline(value).desired_width(320.0))
+                .labelled_by(name.id);
+            changed |= edit.lost_focus();
+        });
+    }
+    if changed {
+        state.commit_info();
+    }
+
     section(ui, tr(lang, Key::SetUnits));
     radio(
         ui,
@@ -1255,6 +1657,18 @@ fn settings(ui: &mut egui::Ui, state: &mut AppState, lang: Lang) {
         &[
             (Density::Field, tr(lang, Key::DensityField)),
             (Density::Office, tr(lang, Key::DensityOffice)),
+        ],
+    );
+
+    // 실시간과 분석 화면의 뷰 배치(UI-11). 다시 실행해도 남는다.
+    section(ui, tr(lang, Key::SetLayout));
+    radio(
+        ui,
+        &mut state.settings.layout,
+        &[
+            (ViewLayout::Standard, tr(lang, Key::LayoutStandard)),
+            (ViewLayout::Large3d, tr(lang, Key::LayoutLarge3d)),
+            (ViewLayout::SlicesOnly, tr(lang, Key::LayoutSlices)),
         ],
     );
 

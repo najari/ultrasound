@@ -8,9 +8,11 @@
 //! | `CONTOMO_SHOT` | 저장할 PNG 파일. 이 값이 있어야 켜진다 |
 //! | `CONTOMO_SHOT_SIM` | `single`, `linear`, `matrix`. 시뮬레이터를 장치로 골라 측정을 시작한다 |
 //! | `CONTOMO_SHOT_MAP` | `열x행`(예: `5x3`). 격자를 만들어 모든 칸을 잰다 |
-//! | `CONTOMO_SHOT_TAB` | `live`, `map`, `waveform`, `settings`. 보일 화면 |
+//! | `CONTOMO_SHOT_TAB` | `live`, `map`, `waveform`, `analysis`, `settings`. 보일 화면 |
 //! | `CONTOMO_SHOT_3D` | `mip`, `iso`, `composite`. 3D 표시 방식 |
 //! | `CONTOMO_SHOT_CUT` | `x`, `y`, `z`. 절단면 |
+//! | `CONTOMO_SHOT_GATHER` | 송신 소자 번호(1부터). 파형 화면을 전체 파형 모아 보기로 바꾼다(UI-12) |
+//! | `CONTOMO_SHOT_LAYOUT` | `standard`, `large3d`, `slices`. 뷰 배치(UI-11). 끝낼 때 원래 배치로 되돌린다 |
 //! | `CONTOMO_SHOT_SPIN` | 초. 그림을 받기 전에 이 시간 동안 3D 뷰를 돌리고, 프레임 간격을 `<PNG 이름>.txt`에 적는다(AT-09) |
 
 use std::path::PathBuf;
@@ -22,7 +24,7 @@ use contomo_render::view3d::{Axis, DisplayMode};
 use eframe::egui;
 
 use crate::engine::{Command, MapSpec};
-use crate::state::{AppState, Status, Tab};
+use crate::state::{AppState, Status, Tab, ViewLayout};
 
 /// 화면이 다 만들어진 뒤 그림을 받기까지 더 그리는 프레임 수
 const SETTLE_FRAMES: u32 = 30;
@@ -34,6 +36,11 @@ pub(crate) struct SelfShot {
     tab: Option<Tab>,
     mode: Option<DisplayMode>,
     cut: Option<Axis>,
+    /// 모아 보기의 송신 소자(0부터)
+    gather: Option<u16>,
+    layout: Option<ViewLayout>,
+    /// 시작하기 전의 배치. 끝낼 때 되돌려 저장되는 설정을 바꾸지 않는다.
+    previous_layout: Option<ViewLayout>,
     /// 3D 뷰를 돌릴 시간
     spin: Option<Duration>,
     /// 돌리는 동안 프레임마다의 시각
@@ -69,6 +76,7 @@ impl SelfShot {
                 "map" => Some(Tab::Map),
                 "waveform" => Some(Tab::Waveform),
                 "settings" => Some(Tab::Settings),
+                "analysis" => Some(Tab::Analysis),
                 _ => None,
             }),
             mode: var("CONTOMO_SHOT_3D").and_then(|v| match v.as_str() {
@@ -83,6 +91,16 @@ impl SelfShot {
                 "z" => Some(Axis::Z),
                 _ => None,
             }),
+            gather: var("CONTOMO_SHOT_GATHER")
+                .and_then(|v| v.parse::<u16>().ok())
+                .and_then(|n| n.checked_sub(1)),
+            layout: var("CONTOMO_SHOT_LAYOUT").and_then(|v| match v.as_str() {
+                "standard" => Some(ViewLayout::Standard),
+                "large3d" => Some(ViewLayout::Large3d),
+                "slices" => Some(ViewLayout::SlicesOnly),
+                _ => None,
+            }),
+            previous_layout: None,
             spin: var("CONTOMO_SHOT_SPIN")
                 .and_then(|v| v.parse::<f64>().ok())
                 .filter(|s| s.is_finite() && *s > 0.0)
@@ -142,6 +160,9 @@ impl SelfShot {
             if let Err(reason) = saved {
                 state.status = Status::Error(format!("{}: {reason}", self.path.display()));
             }
+            if let Some(layout) = self.previous_layout {
+                state.settings.layout = layout;
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return commands;
         }
@@ -151,6 +172,15 @@ impl SelfShot {
 
         if !self.started {
             self.started = true;
+            if let Some(layout) = self.layout {
+                self.previous_layout = Some(state.settings.layout);
+                state.settings.layout = layout;
+            }
+            if let Some(tx) = self.gather {
+                state.gather.on = true;
+                state.gather.tx = tx;
+                commands.push(Command::SetGather(Some(tx)));
+            }
             if let Some(probe) = self.probe {
                 commands.push(Command::UseSimulator(probe));
                 if self.map.is_none() {
@@ -199,7 +229,12 @@ impl SelfShot {
             return commands;
         }
         // 3D 뷰가 있는 화면이면 그림이 그려질 때까지 기다린다
-        let needs_3d = matches!(state.tab, Tab::Live | Tab::Map) && !state.view3d.unavailable;
+        let needs_3d = matches!(state.tab, Tab::Live | Tab::Map)
+            && !state.view3d.unavailable
+            && !(state.tab == Tab::Live && state.settings.layout == ViewLayout::SlicesOnly);
+        if self.gather.is_some() && state.gather.shown.is_none() {
+            ready = false;
+        }
         if needs_3d && (state.shown_3d().is_none() || state.view3d.texture.is_none()) {
             ready = false;
         }

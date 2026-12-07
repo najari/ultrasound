@@ -95,6 +95,39 @@ pub fn write_i16_2d(
     Ok(())
 }
 
+/// `[nz, ny, nx]` 모양의 32 bit 실수 배열을 npy 1.0 형식으로 쓴다. 볼륨을 밖에서 분석할 때
+/// 쓴다(DAT-06). `numpy.load`로 읽으면 `volume[z, y, x]`다.
+pub fn write_f32_3d(mut out: impl Write, shape: [usize; 3], data: &[f32]) -> Result<(), NpyError> {
+    let [nz, ny, nx] = shape;
+    if data.len() != nz * ny * nx {
+        return Err(NpyError::Truncated {
+            rows: nz * ny,
+            cols: nx,
+        });
+    }
+    let mut header =
+        format!("{{'descr': '<f4', 'fortran_order': False, 'shape': ({nz}, {ny}, {nx}), }}");
+    let unpadded = MAGIC.len() + 2 + 2 + header.len() + 1;
+    header.push_str(&" ".repeat((64 - unpadded % 64) % 64));
+    header.push('\n');
+    let header_len = u16::try_from(header.len())
+        .map_err(|_| NpyError::BadHeader("머리말이 너무 길다".to_owned()))?;
+    out.write_all(MAGIC)?;
+    out.write_all(&[1, 0])?;
+    out.write_all(&header_len.to_le_bytes())?;
+    out.write_all(header.as_bytes())?;
+    // 큰 볼륨을 한꺼번에 바이트로 바꾸지 않고 조각으로 나눠 쓴다
+    let mut bytes = Vec::with_capacity(4 * 65_536);
+    for chunk in data.chunks(65_536) {
+        bytes.clear();
+        for value in chunk {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        out.write_all(&bytes)?;
+    }
+    Ok(())
+}
+
 /// 머리말 사전에서 `'key': ` 뒤의 값을 잘라 낸다.
 fn field<'a>(header: &'a str, key: &str) -> Result<&'a str, NpyError> {
     let pattern = format!("'{key}':");

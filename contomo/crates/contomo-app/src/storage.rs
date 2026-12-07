@@ -62,8 +62,8 @@ pub(crate) enum StoreCommand {
         frame: Arc<RawFrame>,
         record: CalibrationRecord,
     },
-    /// 저장한 스캔을 프로젝트 파일로 묶는다.
-    Pack(PathBuf),
+    /// 저장한 스캔을 프로젝트 파일로 묶는다. 사용자가 적은 프로젝트 정보를 함께 쓴다.
+    Pack { path: PathBuf, info: ProjectInfo },
     /// 새 격자 스캔을 시작한다. 칸이 모두 빈 격자를 준다.
     MapDefine(ScanMap),
     /// 격자의 한 칸을 잰 프레임. 스캔으로 저장하고 칸이 그 스캔을 가리키게 한다.
@@ -176,7 +176,7 @@ impl Storage {
                 StoreCommand::Scan { frame, record } => {
                     self.store(&frame, Some(record), true, None);
                 }
-                StoreCommand::Pack(path) => self.pack(&path),
+                StoreCommand::Pack { path, info } => self.pack(&path, info),
                 StoreCommand::MapDefine(map) => self.map = Some((None, map)),
                 StoreCommand::MapCell {
                     col,
@@ -421,13 +421,23 @@ impl Storage {
     }
 
     /// 저장한 스캔을 프로젝트 파일로 묶고 작업 폴더를 지운다.
-    fn pack(&mut self, path: &Path) {
+    fn pack(&mut self, path: &Path, info: ProjectInfo) {
         let Some(session) = self.session.take() else {
             return self.fail("저장한 스캔이 없다");
         };
         let dir = session.work.root().to_owned();
-        let packed = contomo_io::recover_work(&dir)
-            .and_then(|recovered| contomo_io::save_project(path, &recovered.project));
+        let packed = contomo_io::recover_work(&dir).and_then(|mut recovered| {
+            // 이름을 적지 않았으면 장치 이름으로 만든 작업 폴더의 이름을 둔다
+            if info.name.is_empty() {
+                recovered.project.info = ProjectInfo {
+                    name: recovered.project.info.name,
+                    ..info
+                };
+            } else {
+                recovered.project.info = info;
+            }
+            contomo_io::save_project(path, &recovered.project)
+        });
         match packed {
             Ok(()) => {
                 drop(session);

@@ -198,7 +198,7 @@ fn engine_runs_a_whole_session_on_a_line_file() {
         (0, Meters::from_mm(THICKNESS_MM[0])),
         (7, Meters::from_mm(THICKNESS_MM[7])),
     ]));
-    // 교정을 고치면 교정 기록, 모든 판독, 고른 스캔의 파형이 차례로 온다
+    // 교정을 고치면 교정 기록, 프로젝트의 교정 기록 전체, 모든 판독, 고른 스캔의 파형이 차례로 온다
     let calibrated = wait_for(&engine, |e| matches!(e, Event::Trace(_)));
     let Some(Event::Calibrated(record)) = calibrated.first() else {
         panic!("교정 결과가 오지 않았다: {calibrated:?}");
@@ -219,7 +219,11 @@ fn engine_runs_a_whole_session_on_a_line_file() {
             .placement
             .is_some_and(|p| (p.x.as_mm() - 50.0).abs() < 1e-9)
     );
-    let Some(Event::Readings(readings)) = calibrated.get(1) else {
+    assert!(
+        matches!(calibrated.get(1), Some(Event::Details(details)) if details.calibrations.contains(record)),
+        "{calibrated:?}"
+    );
+    let Some(Event::Readings(readings)) = calibrated.get(2) else {
         panic!("판독이 오지 않았다: {calibrated:?}");
     };
     for (i, (reading, truth)) in readings.iter().zip(THICKNESS_MM).enumerate() {
@@ -240,11 +244,39 @@ fn engine_runs_a_whole_session_on_a_line_file() {
     .unwrap();
     send(Command::SetCalibration(faster));
     let recomputed = wait_for(&engine, |e| matches!(e, Event::Trace(_)));
-    let Some(Event::Readings(readings)) = recomputed.get(1) else {
+    let Some(readings) = recomputed.iter().find_map(|e| match e {
+        Event::Readings(readings) => Some(readings),
+        _ => None,
+    }) else {
         panic!("판독이 오지 않았다: {recomputed:?}");
     };
     let d = readings[0].reading.thickness().unwrap().as_mm();
     assert!((d - THICKNESS_MM[0] * 1.1).abs() < 2.0, "{d}");
+
+    // --- 한 두께 교정(CAL-05): 틀린 음속에서 출발해도, 두 두께 교정의 영점 시간을 둔 채
+    // 다른 한 곳으로 음속만 구하면 두 두께 교정과 ±20 m/s 안에서 같다 ---
+    let wrong_velocity =
+        Calibration::manual(MetersPerSecond::new(3300.0), found.zero_time()).unwrap();
+    send(Command::SetCalibration(wrong_velocity));
+    wait_for(&engine, |e| matches!(e, Event::Trace(_)));
+    send(Command::CalibrateOneThickness(
+        2,
+        Meters::from_mm(THICKNESS_MM[2]),
+    ));
+    let one = wait_for(&engine, |e| matches!(e, Event::Trace(_)));
+    let Some(Event::Calibrated(record)) = one.first() else {
+        panic!("교정 결과가 오지 않았다: {one:?}");
+    };
+    let single = record.calibration;
+    assert!(
+        (single.velocity().value() - found.velocity().value()).abs() <= 20.0,
+        "{single:?} / {found:?}"
+    );
+    assert_eq!(single.zero_time(), found.zero_time());
+    assert!(matches!(
+        single.method(),
+        contomo_core::CalibrationMethod::OneThickness { .. }
+    ));
     send(Command::SetCalibration(found));
     wait_for(&engine, |e| matches!(e, Event::Trace(_)));
 

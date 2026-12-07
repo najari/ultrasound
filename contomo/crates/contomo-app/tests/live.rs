@@ -361,3 +361,44 @@ fn cal_04_editing_a_calibration_recomputes_every_scan_that_uses_it() {
     assert_eq!(saved.calibrations[1], CalibrationRecord::bare(truth));
     assert_eq!(saved.scans[4].calibration, Some(1));
 }
+
+#[test]
+fn ui_12_the_32_element_simulator_gives_31_received_waveforms_per_transmitter() {
+    let engine = engine::spawn(|| {}).unwrap();
+    let send = |command: Command| engine.commands.send(command).unwrap();
+    start(&engine, SimProbe::Matrix4x8);
+    send(Command::SetGather(Some(4)));
+    send(Command::SetRate(10.0));
+    send(Command::Play);
+    let seen = wait_for(&engine, |e| matches!(e, Event::Gather(_)));
+    let Some(Event::Gather(gather)) = seen.last() else {
+        unreachable!()
+    };
+    assert_eq!(gather.tx, 4);
+    assert_eq!(gather.traces.len(), 32);
+    assert_eq!(gather.shown(), 31);
+    assert!(gather.traces[4].samples.is_none());
+    assert!(gather.peak > 0.0);
+
+    // 송신 소자를 바꾸면 지금 프레임으로 바로 다시 온다. 끄면 더 오지 않는다.
+    send(Command::Pause);
+    until_quiet(&engine, Duration::from_millis(500));
+    send(Command::SetGather(Some(31)));
+    let seen = wait_for(&engine, |e| matches!(e, Event::Gather(_)));
+    let Some(Event::Gather(gather)) = seen.last() else {
+        unreachable!()
+    };
+    assert_eq!(gather.tx, 31);
+    send(Command::SetGather(None));
+    send(Command::Play);
+    // 재생 중에는 일이 끊이지 않으므로 정해진 시간 동안만 받는다
+    let until = std::time::Instant::now() + Duration::from_millis(800);
+    let mut later = Vec::new();
+    while let Some(left) = until.checked_duration_since(std::time::Instant::now()) {
+        if let Ok(event) = engine.events.recv_timeout(left) {
+            later.push(event);
+        }
+    }
+    assert!(later.iter().any(|e| matches!(e, Event::Volume(_))));
+    assert!(!later.iter().any(|e| matches!(e, Event::Gather(_))));
+}

@@ -5,7 +5,10 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use contomo_core::{ProjectInfo, Scan};
-use contomo_device::{AcqMode, Device, DeviceError, SimProbe, SimScene, SimServer, TcpDevice};
+use contomo_device::{
+    AcqMode, Device, DeviceError, Endpoint, LinkDevice, SerialLink, SimProbe, SimScene, SimServer,
+    serve_port,
+};
 use contomo_io::WorkDir;
 
 /// 다시 연결해 보는 횟수(DEV-06)
@@ -41,6 +44,25 @@ pub fn sim_server(
     Ok(true)
 }
 
+/// 시뮬레이터의 프레임을 직렬 포트로 내보낸다(DEV-05). 멈추라고 할 때까지 돈다.
+///
+/// 가상 직렬 포트 한 쌍(Windows의 com0com, Linux의 `socat` 등)의 한쪽을 주고, 다른 쪽에
+/// `record --connect`나 화면 프로그램으로 연결한다.
+pub fn sim_serial(port: &str, probe: SimProbe, rate_hz: f64) -> Result<bool, String> {
+    let Endpoint::Serial { port, baud } = Endpoint::parse(&format!("serial:{port}")) else {
+        return Err(format!("{port}는 직렬 포트가 아니다"));
+    };
+    let link = SerialLink::open(&port, baud).map_err(|e| format!("{port}: {e}"))?;
+    let handle = serve_port(Box::new(link), probe, SimScene::default(), rate_hz)
+        .map_err(|e| format!("{port}: {e}"))?;
+    println!("장치 흉내 서버가 직렬 포트 {port}({baud} bps)에서 기다린다. 초당 {rate_hz}프레임");
+    // 핸들을 버리면 서버가 멈춘다. 프로그램을 끝낼 때까지 쥐고 있는다.
+    loop {
+        std::thread::sleep(Duration::from_secs(3600));
+        let _ = handle.frames_sent();
+    }
+}
+
 /// 장치에 연결해 받는 프레임을 작업 폴더에 기록한다.
 ///
 /// 프레임을 받으면 `recv <번호>`를, 디스크에 내려쓴 뒤에 `saved <번호>`를 적는다. 연결이
@@ -55,7 +77,7 @@ pub fn record(
     if keep_every == 0 {
         return Err("--keep-every는 1 이상이어야 한다".to_owned());
     }
-    let mut device = TcpDevice::connect(connect).map_err(|e| format!("{connect}: {e}"))?;
+    let mut device = LinkDevice::connect(connect).map_err(|e| format!("{connect}: {e}"))?;
     let geometry = device.info().geometry.clone();
     let info = ProjectInfo {
         name: format!("{} 기록", device.info().model),

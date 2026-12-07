@@ -101,6 +101,8 @@ pub struct SimScene {
     /// 평균하지 않은 한 번 수집의 잡음[표본값, 이득 40 dB 기준]
     pub noise_rms: f64,
     pub crack: Option<SurfaceCrack>,
+    /// 접촉이 떨어졌거나 고장 난 소자의 번호. 이 소자가 낀 쌍에는 잡음만 나온다(DEV-07).
+    pub dead_elements: Vec<u16>,
 }
 
 impl Default for SimScene {
@@ -130,6 +132,7 @@ impl Default for SimScene {
             ],
             noise_rms: 30.0,
             crack: None,
+            dead_elements: Vec::new(),
         }
     }
 }
@@ -345,7 +348,14 @@ impl SimDevice {
             let tx = self.in_specimen(xyz(geometry.elements()[usize::from(pair.tx)].position));
             let rx = self.in_specimen(xyz(geometry.elements()[usize::from(pair.rx)].position));
             trace.fill(0.0);
-            for (arrival, amplitude) in self.echoes(tx, rx) {
+            let dead = self.scene.dead_elements.contains(&pair.tx)
+                || self.scene.dead_elements.contains(&pair.rx);
+            let echoes = if dead {
+                Vec::new()
+            } else {
+                self.echoes(tx, rx)
+            };
+            for (arrival, amplitude) in echoes {
                 let center = (arrival * fs).round() as i64;
                 let lo = (center - window).max(0);
                 let hi = (center + window).min(n as i64 - 1);

@@ -22,7 +22,7 @@ import numpy as np
 
 
 # 이 스크립트가 아는 형식 버전(docs/file-format.md)
-KNOWN_VERSIONS = (1, 2, 3)
+KNOWN_VERSIONS = (1, 2, 3, 4, 5)
 
 
 def main(project_path, csv_path=None):

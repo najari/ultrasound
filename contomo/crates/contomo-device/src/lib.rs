@@ -2,25 +2,27 @@
 //!
 //! 모든 데이터 원천은 [`Device`] 트레이트 하나로 다룬다. 저장한 프레임을 수집 속도에
 //! 맞춰 내보내는 [`ReplayDevice`]와 가상 시편에서 파형을 합성하는 [`SimDevice`]가 있다.
-//! [TcpDevice]는 프로토콜(protocol 모듈)대로 TCP로 연결하고, [SimServer]는
-//! 시뮬레이터를 그 프로토콜로 내보내는 장치 흉내 서버다. 직렬 연결은 5단계에서 넣는다.
+//! [LinkDevice]는 프로토콜(protocol 모듈)대로 TCP나 직렬로 연결하고, [SimServer]는
+//! 시뮬레이터를 그 프로토콜로 내보내는 장치 흉내 서버다.
 
 #![forbid(unsafe_code)]
 
+mod link;
 pub mod protocol;
 mod replay;
 mod sim;
 mod sim_server;
-mod tcp;
+pub mod transport;
 
 use std::time::Duration;
 
 use contomo_core::{Hertz, Meters, ProbeGeometry, RawFrame, Seconds};
 
+pub use link::{Endpoint, LinkDevice, LinkStats};
 pub use replay::ReplayDevice;
 pub use sim::{Reflector, SimDevice, SimProbe, SimScene, SurfaceCrack};
-pub use sim_server::{Faults, ServerHandle, SimServer};
-pub use tcp::{LinkStats, TcpDevice};
+pub use sim_server::{Faults, ServerHandle, SimServer, serve_port};
+pub use transport::{Framing, MemoryPort, SerialLink, Transport, memory_pair};
 
 /// 장치가 알려 주는 정보
 #[derive(Clone, Debug, PartialEq)]

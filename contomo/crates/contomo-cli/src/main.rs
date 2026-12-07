@@ -65,19 +65,34 @@ enum Command {
         #[arg(long, default_value_t = 35.0, allow_negative_numbers = true)]
         mute_tail_us: f64,
     },
-    /// 공개 데이터를 가져와 프로젝트 파일로 저장한다.
+    /// 다른 곳의 데이터를 가져와 프로젝트 파일로 저장한다.
     Import {
         /// 데이터의 종류
         kind: ImportKind,
-        /// 가져올 파일들
+        /// 가져올 파일들. mira는 측정 폴더 하나
         #[arg(required = true)]
         inputs: Vec<PathBuf>,
         /// 저장할 프로젝트 파일(.contomo)
         #[arg(short, long)]
         output: PathBuf,
-        /// 송신과 수신 소자의 간격[mm]
+        /// pk266: 송신과 수신 소자의 간격[mm]
         #[arg(long, default_value_t = 0.0)]
         spacing_mm: f64,
+        /// mira: 파형의 표본화 주파수[kHz]. 설명서에 없어 장비의 보증서에서 찾아 준다
+        #[arg(long)]
+        sample_rate_khz: Option<f64>,
+        /// mira: 이웃한 열 사이의 간격[mm]. 설명서에 없다
+        #[arg(long)]
+        column_pitch_mm: Option<f64>,
+        /// mira: 이웃한 행 사이의 간격[mm]. 설명서에 없다
+        #[arg(long)]
+        row_pitch_mm: Option<f64>,
+        /// mira: 종파로 잰 데이터다. 주지 않으면 횡파로 본다
+        #[arg(long)]
+        longitudinal: bool,
+        /// mira: 행렬 모드의 소자 번호가 열을 따라(1.1, 1.2, …) 매겨졌다. 주지 않으면 행을 따라(1.1, 2.1, …)
+        #[arg(long)]
+        column_major: bool,
     },
     /// 프로젝트의 모든 스캔에서 두께를 구한다.
     Thickness {
@@ -96,11 +111,15 @@ enum Command {
         #[arg(long)]
         csv: Option<PathBuf>,
     },
-    /// 장치 흉내 서버. 시뮬레이터의 프레임을 프로토콜대로 TCP로 보낸다.
+    /// 장치 흉내 서버. 시뮬레이터의 프레임을 프로토콜대로 TCP나 직렬 포트로 보낸다.
     SimServer {
         /// 기다릴 주소
         #[arg(long, default_value = "127.0.0.1:7340")]
         listen: String,
+        /// TCP 대신 이 직렬 포트로 보낸다(COM5, /dev/ttyS1, 뒤에 @속도). 가상 직렬 포트
+        /// 한 쌍의 한쪽을 준다
+        #[arg(long)]
+        serial: Option<String>,
         #[arg(long, value_enum, default_value = "matrix")]
         probe: ProbeKind,
         /// 초당 프레임 수
@@ -112,7 +131,7 @@ enum Command {
     },
     /// 장치에 연결해 받는 프레임을 작업 폴더에 기록한다.
     Record {
-        /// 장치의 주소
+        /// 장치의 주소. `COM3`, `/dev/ttyACM0`처럼 적으면 직렬 포트다
         #[arg(long, default_value = "127.0.0.1:7340")]
         connect: String,
         /// 작업 폴더. 없거나 비어 있어야 한다.
@@ -165,6 +184,8 @@ enum BenchTarget {
 enum ImportKind {
     /// BAM 계단형 시편 Pk266의 횡파 줄 스캔 CSV
     Pk266,
+    /// A1040 MIRA 3D의 측정 폴더(DAT-05)
+    Mira,
 }
 
 /// 종료 코드: 0 성공, 1 회귀 시험이나 성능 기준 실패, 2 실행하지 못함
@@ -227,10 +248,53 @@ fn run(cli: Cli) -> Result<bool, String> {
             cpu,
         ),
         Command::Import {
+            kind: ImportKind::Mira,
+            inputs,
+            output,
+            sample_rate_khz,
+            column_pitch_mm,
+            row_pitch_mm,
+            longitudinal,
+            column_major,
+            ..
+        } => {
+            let [folder] = inputs.as_slice() else {
+                return Err("MIRA 3D 측정 폴더는 하나만 준다".to_owned());
+            };
+            // 설명서에 없는 값은 짐작하지 않는다. 사용자가 주어야 한다.
+            let need = |value: Option<f64>, name: &str| {
+                value.ok_or_else(|| {
+                    format!("{name}을(를) 주어야 한다. 설명서에 없는 값이어서 기본값을 두지 않았다")
+                })
+            };
+            let assumptions = contomo_io::MiraAssumptions {
+                sample_rate: contomo_core::Hertz::from_khz(need(
+                    sample_rate_khz,
+                    "--sample-rate-khz",
+                )?),
+                column_pitch: Meters::from_mm(need(column_pitch_mm, "--column-pitch-mm")?),
+                row_pitch: Meters::from_mm(need(row_pitch_mm, "--row-pitch-mm")?),
+                wave: if longitudinal {
+                    contomo_core::WaveMode::Longitudinal
+                } else {
+                    contomo_core::WaveMode::Shear
+                },
+                element_order: if column_major {
+                    contomo_io::MiraElementOrder::ColumnMajor
+                } else {
+                    contomo_io::MiraElementOrder::RowMajor
+                },
+            };
+            let report = batch::import_mira(folder, &output, &assumptions)?;
+            print!("{report}");
+            Ok(true)
+        }
+        Command::Import {
             kind: ImportKind::Pk266,
             inputs,
             output,
             spacing_mm,
+            ..
         } => {
             let count = batch::import_pk266(&inputs, &output, Meters::from_mm(spacing_mm))?;
             println!(
@@ -279,6 +343,7 @@ fn run(cli: Cli) -> Result<bool, String> {
         }
         Command::SimServer {
             listen,
+            serial,
             probe,
             rate,
             disconnect_every_s,
@@ -293,7 +358,10 @@ fn run(cli: Cli) -> Result<bool, String> {
                 Some(s) => return Err(format!("끊는 간격 {s}초는 쓸 수 없다")),
                 None => None,
             };
-            link::sim_server(&listen, probe, rate, every)
+            match serial {
+                Some(port) => link::sim_serial(&port, probe, rate),
+                None => link::sim_server(&listen, probe, rate, every),
+            }
         }
         Command::Record {
             connect,

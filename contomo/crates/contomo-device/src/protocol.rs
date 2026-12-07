@@ -363,10 +363,10 @@ fn wave_payload(p: &WavePacket) -> Vec<u8> {
     out
 }
 
-/// 메시지를 TCP로 보낼 바이트로 만든다(길이, 내용, CRC).
-pub fn encode(message: &Message) -> Result<Vec<u8>, ProtocolError> {
+/// 메시지의 내용(틀의 길이와 CRC를 뺀 것)을 만든다.
+fn payload_of(message: &Message) -> Result<Vec<u8>, ProtocolError> {
     let malformed = |e: postcard::Error| ProtocolError::Malformed(e.to_string());
-    let payload = match message {
+    Ok(match message {
         Message::Wave(packet) => wave_payload(packet),
         Message::Request(request) => {
             let mut out = MAGIC_CONTROL.to_vec();
@@ -380,7 +380,12 @@ pub fn encode(message: &Message) -> Result<Vec<u8>, ProtocolError> {
             out.extend(postcard::to_allocvec(reply).map_err(malformed)?);
             out
         }
-    };
+    })
+}
+
+/// 메시지를 TCP로 보낼 바이트로 만든다(길이, 내용, CRC).
+pub fn encode(message: &Message) -> Result<Vec<u8>, ProtocolError> {
+    let payload = payload_of(message)?;
     let length = payload.len() + 4;
     if length > MAX_MESSAGE {
         return Err(ProtocolError::BadLength(length));
@@ -503,8 +508,133 @@ impl Decoder {
     }
 }
 
-/// 파형 패킷을 모아 프레임을 만든다(설계 문서 4.4절).
-///
+/// 직렬 연결로 보낼 바이트로 만든다(protocol.md 2절). 내용과 CRC를 COBS로 부호화하고 0x00 한
+/// 바이트로 끝낸다. 부호화한 바이트에는 끝의 0x00 말고는 0x00이 없다.
+pub fn encode_serial(message: &Message) -> Result<Vec<u8>, ProtocolError> {
+    let mut raw = payload_of(message)?;
+    if raw.len() + 4 > MAX_MESSAGE {
+        return Err(ProtocolError::BadLength(raw.len() + 4));
+    }
+    let crc = crc32(&raw);
+    raw.extend_from_slice(&crc.to_le_bytes());
+    let mut out = cobs_encode(&raw);
+    out.push(0);
+    Ok(out)
+}
+
+/// COBS 부호화. 0x00이 없는 바이트열로 바꾼다. 254바이트마다 1바이트가 는다.
+fn cobs_encode(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + data.len() / 254 + 2);
+    let mut code_at = 0;
+    out.push(0);
+    let mut code = 1u8;
+    for &byte in data {
+        if byte == 0 {
+            out[code_at] = code;
+            code_at = out.len();
+            out.push(0);
+            code = 1;
+            continue;
+        }
+        out.push(byte);
+        code += 1;
+        if code == 0xFF {
+            out[code_at] = code;
+            code_at = out.len();
+            out.push(0);
+            code = 1;
+        }
+    }
+    out[code_at] = code;
+    out
+}
+
+/// COBS 복호화. 틀이 깨졌으면 `None`이다.
+fn cobs_decode(data: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut at = 0;
+    while at < data.len() {
+        let code = usize::from(data[at]);
+        if code == 0 {
+            return None;
+        }
+        let end = at + code;
+        if end > data.len() {
+            return None;
+        }
+        out.extend_from_slice(&data[at + 1..end]);
+        at = end;
+        // 마지막 덩어리 뒤와 꽉 찬 덩어리(0xFF) 뒤에는 0x00이 없다
+        if code != 0xFF && at < data.len() {
+            out.push(0);
+        }
+    }
+    Some(out)
+}
+
+/// 직렬 연결의 바이트 흐름에서 메시지를 꺼낸다. 0x00이 메시지의 끝이어서, 깨진 메시지를
+/// 버린 뒤에도 다음 0x00부터 다시 읽는다.
+#[derive(Default)]
+pub struct SerialDecoder {
+    buffer: Vec<u8>,
+    /// CRC가 틀렸거나 해석하지 못해 버린 메시지의 수
+    rejected: u64,
+}
+
+impl SerialDecoder {
+    pub fn push(&mut self, bytes: &[u8]) {
+        self.buffer.extend_from_slice(bytes);
+    }
+
+    pub fn rejected(&self) -> u64 {
+        self.rejected
+    }
+
+    /// 메시지 하나를 꺼낸다. 아직 끝(0x00)이 오지 않았으면 `Ok(None)`이다.
+    ///
+    /// 끝이 오지 않은 채로 최대 길이를 넘게 쌓이면 그때까지의 바이트를 버린다. 깨진 메시지는
+    /// 버리고 오류로 알린다. 다음에 부르면 그다음 메시지를 읽는다.
+    pub fn next_message(&mut self) -> Result<Option<Message>, ProtocolError> {
+        loop {
+            let Some(end) = self.buffer.iter().position(|&b| b == 0) else {
+                // COBS는 254바이트마다 1바이트를 더한다
+                let limit = MAX_MESSAGE + MAX_MESSAGE / 254 + 2;
+                if self.buffer.len() > limit {
+                    let length = self.buffer.len();
+                    self.buffer.clear();
+                    self.rejected += 1;
+                    return Err(ProtocolError::BadLength(length));
+                }
+                return Ok(None);
+            };
+            let frame: Vec<u8> = self.buffer.drain(..=end).collect();
+            let frame = &frame[..frame.len() - 1];
+            // 빈 틀은 끝을 겹쳐 보낸 것이다. 건너뛴다.
+            if frame.is_empty() {
+                continue;
+            }
+            let decoded = match cobs_decode(frame) {
+                None => Err(ProtocolError::Malformed("COBS 틀이 깨졌다".to_owned())),
+                Some(raw) if raw.len() < 8 => Err(ProtocolError::BadLength(raw.len())),
+                Some(raw) => {
+                    let (payload, crc) = raw.split_at(raw.len() - 4);
+                    let expected = u32::from_le_bytes([crc[0], crc[1], crc[2], crc[3]]);
+                    if crc32(payload) == expected {
+                        decode_payload(payload)
+                    } else {
+                        Err(ProtocolError::BadCrc)
+                    }
+                }
+            };
+            if decoded.is_err() {
+                self.rejected += 1;
+            }
+            return decoded.map(Some);
+        }
+    }
+}
+
+/// 파형 패킷을 모아 프레임을 만든다(설계 문서 4.4절).///
 /// 프레임 번호가 같은 패킷을 송신 소자별로 모은다. 빠진 송신이 있는 채로 다음 프레임의
 /// 패킷이 오면 앞 프레임을 버리고 누락으로 센다(DEV-06).
 pub struct FrameAssembler {
@@ -845,6 +975,110 @@ mod tests {
         }
     }
 
+    #[test]
+    fn dev_05_cobs_round_trips_the_edge_cases() {
+        let cases: Vec<Vec<u8>> = vec![
+            vec![],
+            vec![0],
+            vec![0, 0],
+            vec![1, 0, 2],
+            vec![7; 253],
+            vec![7; 254],
+            vec![7; 255],
+            [vec![9; 254], vec![0], vec![9; 300]].concat(),
+            (0..=255u8).cycle().take(2000).collect(),
+        ];
+        for data in cases {
+            let encoded = cobs_encode(&data);
+            assert!(!encoded.contains(&0), "{}바이트", data.len());
+            assert!(encoded.len() <= data.len() + data.len() / 254 + 1);
+            assert_eq!(
+                cobs_decode(&encoded),
+                Some(data.clone()),
+                "{}바이트",
+                data.len()
+            );
+        }
+        // 덩어리 길이가 남은 바이트보다 길면 깨진 것이다
+        assert_eq!(cobs_decode(&[5, 1, 2]), None);
+        assert_eq!(cobs_decode(&[2, 1, 0, 1]), None);
+    }
+
+    #[test]
+    fn dev_05_ten_thousand_random_packets_round_trip_over_a_serial_stream() {
+        let mut rng = Rng(0x5E71_A100_0000_0001);
+        let packets: Vec<WavePacket> = (0..10_000).map(|_| random_packet(&mut rng)).collect();
+        let mut stream = Vec::new();
+        for packet in &packets {
+            let bytes = encode_serial(&Message::Wave(packet.clone())).unwrap();
+            // 끝 말고는 0x00이 없다
+            assert_eq!(bytes.iter().filter(|&&b| b == 0).count(), 1);
+            assert_eq!(bytes.last(), Some(&0));
+            stream.extend(bytes);
+        }
+        let mut decoder = SerialDecoder::default();
+        let mut decoded = Vec::with_capacity(packets.len());
+        let mut at = 0;
+        while at < stream.len() {
+            let end = (at + 1 + (rng.next() % 997) as usize).min(stream.len());
+            decoder.push(&stream[at..end]);
+            at = end;
+            while let Some(message) = decoder.next_message().unwrap() {
+                let Message::Wave(packet) = message else {
+                    panic!("파형이 아닌 메시지가 나왔다");
+                };
+                decoded.push(packet);
+            }
+        }
+        assert!(decoded == packets);
+        assert_eq!(decoder.rejected(), 0);
+
+        // 제어 메시지와 겹친 끝 바이트
+        let mut decoder = SerialDecoder::default();
+        let request = Message::Request(Request::Start { continuous: true });
+        decoder.push(&[0, 0]);
+        decoder.push(&encode_serial(&request).unwrap());
+        assert_eq!(decoder.next_message(), Ok(Some(request)));
+        assert_eq!(decoder.next_message(), Ok(None));
+    }
+
+    #[test]
+    fn dev_05_a_corrupt_serial_message_is_dropped_and_the_next_one_is_read() {
+        let mut rng = Rng(0xC0B5_0000_0000_0007);
+        let mut decoder = SerialDecoder::default();
+        for round in 0..10_000u32 {
+            let mut bytes = encode_serial(&Message::Wave(random_packet(&mut rng))).unwrap();
+            // 끝의 0x00 말고 한 바이트를 바꾼다. 0x00이 되면 메시지가 둘로 갈린다.
+            let at = (rng.next() as usize) % (bytes.len() - 1);
+            bytes[at] ^= (1 + rng.next() % 255) as u8;
+            decoder.push(&bytes);
+            let good = random_packet(&mut rng);
+            decoder.push(&encode_serial(&Message::Wave(good.clone())).unwrap());
+            // 깨진 메시지는 하나 이상의 오류가 되고, 틀린 메시지로 읽히지 않는다
+            let mut errors = 0;
+            loop {
+                match decoder.next_message() {
+                    Ok(Some(Message::Wave(packet))) => {
+                        assert_eq!(packet, good, "{round}번째");
+                        break;
+                    }
+                    Ok(other) => panic!("{round}번째: {other:?}"),
+                    Err(_) => errors += 1,
+                }
+            }
+            assert!(errors >= 1, "{round}번째");
+        }
+        assert!(decoder.rejected() >= 10_000);
+
+        // 끝이 오지 않은 채로 너무 길게 쌓이면 버린다
+        let mut decoder = SerialDecoder::default();
+        decoder.push(&vec![1u8; MAX_MESSAGE + MAX_MESSAGE / 254 + 3]);
+        assert!(matches!(
+            decoder.next_message(),
+            Err(ProtocolError::BadLength(_))
+        ));
+        assert_eq!(decoder.next_message(), Ok(None));
+    }
     #[test]
     fn dev_06_a_frame_with_a_missing_transmit_is_dropped_and_counted() {
         let mut device = SimDevice::new(SimProbe::Linear12, SimScene::default());

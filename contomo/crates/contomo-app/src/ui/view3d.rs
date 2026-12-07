@@ -97,6 +97,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut AppState, lang: Lang, size: eg
         response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::Role::Canvas, true, tr(lang, Key::View3dArea))
         });
+        remember_rect(ui.ctx(), VIEW3D_RECT, rect);
         let scale = ui.ctx().pixels_per_point();
         state.view3d.wanted = [
             (rect.width() * scale).round().max(1.0) as u32,

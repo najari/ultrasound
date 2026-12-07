@@ -24,8 +24,19 @@ use crate::slices::{
 };
 use crate::storage::DiskState;
 
+/// 전체 파형 모아 보기(UI-12)
+#[derive(Clone, Debug, Default)]
+pub struct GatherPanel {
+    /// 켰는가. 켜면 파형 화면이 모아 보기가 된다.
+    pub on: bool,
+    /// 송신 소자(0부터)
+    pub tx: u16,
+    /// 엔진이 보낸 마지막 모아 보기
+    pub shown: Option<Arc<contomo_dsp::Gather>>,
+}
+
 /// 화면
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Tab {
     Live,
     Map,
@@ -99,6 +110,21 @@ pub struct Settings {
     pub lang: Lang,
     pub density: Density,
     pub length_unit: LengthUnit,
+    /// 실시간과 분석 화면의 뷰 배치(UI-11). 이 값이 없던 판의 설정은 표준으로 읽는다.
+    #[serde(default)]
+    pub layout: ViewLayout,
+}
+
+/// 실시간과 분석 화면에서 단면 셋과 3D 뷰를 놓는 방식(UI-11)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ViewLayout {
+    /// 왼쪽부터 B, D, 그리고 오른쪽 칸의 위에 C, 아래에 3D
+    #[default]
+    Standard,
+    /// 왼쪽에 3D를 크게, 오른쪽 위에 B와 D, 그 아래에 C
+    Large3d,
+    /// 단면 셋만. 3D를 그리지 않아 GPU가 약한 장비에서 쓴다
+    SlicesOnly,
 }
 
 /// 화면이 내는 요청
@@ -110,6 +136,85 @@ pub enum Action {
     PickOpen,
     /// 저장할 자리를 고르는 대화상자를 띄운다
     PickSave,
+    /// 화면의 한 자리를 보고서 그림으로 담는다(RPT-01)
+    Capture(Box<CaptureRequest>),
+    /// 보고서 PDF를 저장할 자리를 고르는 대화상자를 띄운다(RPT-02)
+    PickReport,
+    /// 내보낼 자리를 고르는 대화상자를 띄우고 내보낸다(DAT-06)
+    Export(ExportKind),
+}
+
+/// 내보낼 것
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportKind {
+    /// 두께 지도를 CSV로
+    ThicknessCsv,
+    /// 지금 보는 볼륨을 npy로
+    VolumeNpy,
+    /// 보고서에 담은 그림들을 PNG로
+    FiguresPng,
+}
+
+/// 보고서 그림을 담아 달라는 청. 앱이 창의 화면을 받아 `rect`를 오려 낸다.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CaptureRequest {
+    /// 뷰가 화면에 그려진 자리[egui 점]
+    pub rect: eframe::egui::Rect,
+    pub title: String,
+    /// 담는 순간의 측정 조건과 커서 값
+    pub conditions: Vec<(String, String)>,
+}
+
+/// 보고서에 담은 그림(RPT-01)
+#[derive(Clone, Debug, PartialEq)]
+pub struct Figure {
+    pub title: String,
+    pub description: String,
+    /// 담는 순간의 측정 조건과 커서 값
+    pub conditions: Vec<(String, String)>,
+    pub image: SliceImage,
+}
+
+impl Figure {
+    /// 창의 화면에서 청한 자리를 오려 그림을 만든다. `scale`은 egui 점 하나의 화소 수다.
+    /// 자리가 화면 밖이면 `None`이다.
+    pub fn from_screen(
+        screen: &eframe::egui::ColorImage,
+        scale: f32,
+        request: CaptureRequest,
+    ) -> Option<Self> {
+        let (width, height) = (screen.width(), screen.height());
+        let edge =
+            |value: f32, limit: usize| (value * scale).round().clamp(0.0, limit as f32) as usize;
+        let (x0, x1) = (
+            edge(request.rect.min.x, width),
+            edge(request.rect.max.x, width),
+        );
+        let (y0, y1) = (
+            edge(request.rect.min.y, height),
+            edge(request.rect.max.y, height),
+        );
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        let mut rgba = Vec::with_capacity((x1 - x0) * (y1 - y0) * 4);
+        for y in y0..y1 {
+            for pixel in &screen.pixels()[y * width + x0..y * width + x1] {
+                // 보고서의 그림은 불투명하다
+                rgba.extend_from_slice(&[pixel.r(), pixel.g(), pixel.b(), 255]);
+            }
+        }
+        Some(Self {
+            title: request.title,
+            description: String::new(),
+            conditions: request.conditions,
+            image: SliceImage {
+                width: x1 - x0,
+                height: y1 - y0,
+                rgba,
+            },
+        })
+    }
 }
 
 /// 게이트 하나. 시각 구간과 그 안의 최댓값이다.
@@ -183,12 +288,14 @@ pub struct LiveView {
     /// 볼륨이 도착하는 간격[s]. 갱신 속도를 보여 주는 데 쓴다.
     pub interval_s: Option<f32>,
     last_volume_at: Option<std::time::Instant>,
+    /// 볼륨을 받을 때마다 오른다. 같은 프레임을 다시 처리한 볼륨도 새 볼륨이다.
+    pub volume_version: u64,
 }
 
 /// 3D 뷰에 보이는 볼륨
 pub enum Shown3d {
-    /// 실시간 화면의 볼륨
-    Live(Arc<VolumeView>),
+    /// 실시간 화면의 볼륨과, 볼륨이 바뀔 때마다 오르는 번호
+    Live(Arc<VolumeView>, u64),
     /// 맵의 합성 볼륨과 그 판 번호
     Map(Arc<contomo_core::Volume>, u64),
 }
@@ -196,7 +303,7 @@ pub enum Shown3d {
 impl Shown3d {
     pub fn volume(&self) -> &contomo_core::Volume {
         match self {
-            Self::Live(view) => &view.volume,
+            Self::Live(view, _) => &view.volume,
             Self::Map(volume, _) => volume,
         }
     }
@@ -204,7 +311,7 @@ impl Shown3d {
     /// 볼륨이 바뀌었는지 알아보는 값. 같은 값이면 GPU에 다시 올리지 않는다.
     pub fn key(&self) -> (u8, u64) {
         match self {
-            Self::Live(view) => (0, view.seq),
+            Self::Live(_, version) => (0, *version),
             Self::Map(_, version) => (1, *version),
         }
     }
@@ -259,8 +366,94 @@ impl Default for View3d {
     }
 }
 
+/// 판독 도구(UI-09)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tool {
+    /// 누른 자리로 커서를 옮긴다.
+    #[default]
+    Cursor,
+    Point,
+    Distance,
+    Box,
+    Curve,
+}
+
+impl Tool {
+    pub const ALL: [Self; 5] = [
+        Self::Cursor,
+        Self::Point,
+        Self::Distance,
+        Self::Box,
+        Self::Curve,
+    ];
+}
+
+/// 분석 화면이 보는 데이터
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Subject {
+    /// 고른 스캔을 재구성한 볼륨
+    #[default]
+    Scan,
+    /// 맵의 합성 볼륨
+    Map,
+}
+
+/// 분석 화면의 상태(UI-09)
+pub struct AnalysisPanel {
+    pub subject: Subject,
+    pub tool: Tool,
+    /// 점을 찍을 때 둘레의 가장 큰 값에 맞춘다.
+    pub snap: bool,
+    /// 새 주석에 붙일 종류
+    pub kind: contomo_core::AnnotationKind,
+    /// 찍고 있는 점들. 도구가 필요한 만큼 모이면 주석이 된다.
+    pub pending: Vec<Position>,
+    /// 목록에서 고른 주석
+    pub selected: Option<usize>,
+    /// 고른 주석의 메모. 편집 중인 글이다.
+    pub note: String,
+    /// 커서가 가리키는 복셀
+    pub cursor: [u32; 3],
+    /// B(X–Z), C(X–Y), D(Y–Z) 단면 그림
+    pub images: [Option<SliceImage>; 3],
+    pub textures: [Option<(u64, eframe::egui::TextureHandle)>; 3],
+    /// 그림을 다시 만들 때마다 오른다.
+    pub version: u64,
+    /// 그림을 만든 조건. 달라지면 다시 만든다.
+    built: Option<((u8, u64), [u32; 3], DisplayParams)>,
+}
+
+impl Default for AnalysisPanel {
+    fn default() -> Self {
+        Self {
+            subject: Subject::default(),
+            tool: Tool::default(),
+            snap: true,
+            kind: contomo_core::AnnotationKind::default(),
+            pending: Vec::new(),
+            selected: None,
+            note: String::new(),
+            cursor: [0; 3],
+            images: [None, None, None],
+            textures: [None, None, None],
+            version: 0,
+            built: None,
+        }
+    }
+}
+
+/// 점을 찍을 때 봉우리를 찾는 범위[복셀]
+const SNAP_REACH: u32 = 3;
+
 /// 격자의 칸(열, 행)
 pub type CellAt = (u32, u32);
+
+/// 두께 지도와 그 격자, 열을 덮은 칸의 수
+pub type ThicknessSource = (
+    contomo_core::VolumeGrid,
+    Arc<contomo_dsp::ThicknessMap>,
+    Option<Arc<Vec<u8>>>,
+);
 
 /// 맵 화면의 상태(UI-08)
 #[derive(Default)]
@@ -366,6 +559,21 @@ pub struct AppState {
     pub live: LiveView,
     pub map: MapPanel,
     pub view3d: View3d,
+    /// 프로젝트의 주석(UI-09)
+    pub annotations: Vec<contomo_core::Annotation>,
+    pub analysis: AnalysisPanel,
+    /// 보고서에 담은 그림. 프로젝트 파일에는 저장하지 않는다.
+    pub figures: Vec<Figure>,
+    /// 소자별 신호 수준(DEV-07)
+    pub elements: Option<Arc<crate::engine::ElementStatus>>,
+    /// 전체 파형 모아 보기(UI-12)
+    pub gather: GatherPanel,
+    /// 장치의 배터리와 온도
+    pub health: Option<contomo_device::Health>,
+    /// 프로젝트 정보와 교정 기록. 보고서에 쓴다.
+    pub details: Arc<crate::engine::ProjectDetails>,
+    /// 설정 화면에서 편집 중인 프로젝트 정보
+    pub info_input: contomo_core::ProjectInfo,
     pub backend: Option<Backend>,
     /// 자동 교정이 값을 내지 못한 이유. 앞의 교정값을 그대로 쓰고 있다.
     pub calibration_warning: Option<String>,
@@ -431,6 +639,14 @@ impl AppState {
             live: LiveView::default(),
             map: MapPanel::default(),
             view3d: View3d::default(),
+            annotations: Vec::new(),
+            analysis: AnalysisPanel::default(),
+            figures: Vec::new(),
+            elements: None,
+            gather: GatherPanel::default(),
+            health: None,
+            details: Arc::default(),
+            info_input: contomo_core::ProjectInfo::default(),
             backend: None,
             calibration_warning: None,
             calibration_record: None,
@@ -477,6 +693,9 @@ impl AppState {
                 self.device = DeviceKind::Replay;
                 self.device_model.clear();
                 self.close_map();
+                self.elements = None;
+                self.gather.shown = None;
+                self.health = None;
                 self.link = None;
                 self.link_stats = LinkStats::default();
                 self.live = LiveView::default();
@@ -537,7 +756,21 @@ impl AppState {
                 self.map.view = Some(view);
                 self.refresh_map();
             }
+            Event::Annotations(notes) => {
+                // 고른 주석이 지워졌으면 고르기를 푼다
+                if self.analysis.selected.is_some_and(|i| i >= notes.len()) {
+                    self.analysis.selected = None;
+                }
+                self.annotations = notes;
+            }
             Event::MapProgress(progress) => self.map.progress = progress,
+            Event::Elements(status) => self.elements = Some(status),
+            Event::Gather(gather) => self.gather.shown = Some(gather),
+            Event::Details(details) => {
+                self.info_input = details.info.clone();
+                self.details = details;
+            }
+            Event::Health(health) => self.health = Some(health),
             Event::Volume(view) => self.accept_volume(view),
             Event::CalibrationWarning(warning) => self.calibration_warning = warning,
             Event::Backend(backend) => self.backend = Some(backend),
@@ -604,8 +837,183 @@ impl AppState {
         self.map.version += 1;
     }
 
+    /// 분석 화면이 보는 볼륨. 맵을 골랐는데 맵이 없으면 스캔의 볼륨이다.
+    pub fn analysis_shown(&self) -> Option<Shown3d> {
+        if self.analysis.subject == Subject::Map
+            && let Some(view) = &self.map.view
+            && let Some(volume) = &view.volume
+        {
+            return Some(Shown3d::Map(Arc::clone(volume), view.version));
+        }
+        let version = self.live.volume_version;
+        self.live
+            .volume
+            .clone()
+            .map(|view| Shown3d::Live(view, version))
+    }
+
+    /// 분석 화면에서 새 주석이 붙을 데이터
+    pub fn analysis_target(&self) -> Option<contomo_core::AnnotationTarget> {
+        match self.analysis_shown()? {
+            Shown3d::Map(..) => Some(contomo_core::AnnotationTarget::Map(0)),
+            Shown3d::Live(..) => Some(contomo_core::AnnotationTarget::Scan(self.selected)),
+        }
+    }
+
+    /// 분석 화면의 단면 그림을 조건이 바뀌었을 때만 다시 만든다.
+    pub fn refresh_analysis(&mut self) {
+        let Some(shown) = self.analysis_shown() else {
+            self.analysis.images = [None, None, None];
+            self.analysis.built = None;
+            return;
+        };
+        let grid = *shown.volume().grid();
+        let limit = [grid.nx() - 1, grid.ny() - 1, grid.nz() - 1];
+        // 다른 데이터로 바뀌었으면 커서를 가운데에 둔다
+        let same_source = self
+            .analysis
+            .built
+            .is_some_and(|(key, _, _)| key.0 == shown.key().0);
+        if !same_source || (0..3).any(|axis| self.analysis.cursor[axis] > limit[axis]) {
+            self.analysis.cursor = [grid.nx() / 2, grid.ny() / 2, grid.nz() / 2];
+        }
+        let wanted = (shown.key(), self.analysis.cursor, self.display);
+        if self.analysis.built == Some(wanted) {
+            return;
+        }
+        let [ix, iy, iz] = self.analysis.cursor;
+        let volume = shown.volume();
+        self.analysis.images = [
+            Some(slice(volume, Plane::Xz, iy, &self.display)),
+            Some(slice(volume, Plane::Xy, iz, &self.display)),
+            Some(slice(volume, Plane::Yz, ix, &self.display)),
+        ];
+        self.analysis.version += 1;
+        self.analysis.built = Some(wanted);
+    }
+
+    /// 분석 화면의 커서가 가리키는 좌표
+    pub fn analysis_cursor(&self) -> Option<Position> {
+        let shown = self.analysis_shown()?;
+        let [ix, iy, iz] = self.analysis.cursor;
+        let grid = shown.volume().grid();
+        let at = [
+            ix.min(grid.nx() - 1),
+            iy.min(grid.ny() - 1),
+            iz.min(grid.nz() - 1),
+        ];
+        Some(grid.position(at[0], at[1], at[2]))
+    }
+
+    /// 분석 화면의 한 단면에서 고른 자리를 처리한다. `plane`의 두 좌표는 고른 자리에서,
+    /// 나머지 하나는 커서에서 가져온다. 커서 도구이거나 끄는 중이면 커서를 옮기고, 아니면
+    /// 판독 도구의 점으로 쓴다.
+    pub fn analysis_pick(&mut self, plane: Plane, at: (Meters, Meters), clicked: bool) {
+        let (Some(shown), Some(mut point)) = (self.analysis_shown(), self.analysis_cursor()) else {
+            return;
+        };
+        match plane {
+            Plane::Xz => (point.x, point.z) = at,
+            Plane::Xy => (point.x, point.y) = at,
+            Plane::Yz => (point.y, point.z) = at,
+        }
+        let volume = shown.volume();
+        if self.analysis.tool == Tool::Cursor || !clicked {
+            self.analysis.cursor = volume.grid().nearest(point);
+            return;
+        }
+        if self.analysis.tool == Tool::Point && self.analysis.snap {
+            point = contomo_dsp::snap_to_peak(volume, point, SNAP_REACH);
+        }
+        self.analysis.pending.push(point);
+        use contomo_core::AnnotationShape as Shape;
+        let points = &self.analysis.pending;
+        let shape = match (self.analysis.tool, points.as_slice()) {
+            (Tool::Point, [p]) => Some(Shape::Point(*p)),
+            (Tool::Distance, [a, b]) => Some(Shape::Distance(*a, *b)),
+            (Tool::Box, [a, b]) => Some(Shape::boxed(*a, *b)),
+            // 곡선은 사람이 끝낼 때까지 점을 모은다
+            _ => None,
+        };
+        if let Some(shape) = shape {
+            self.add_annotation(shape);
+        }
+    }
+
+    /// 찍던 점들로 곡선을 만든다. 점이 둘보다 적으면 아무 일도 하지 않는다.
+    pub fn finish_curve(&mut self) {
+        if self.analysis.tool == Tool::Curve && self.analysis.pending.len() >= 2 {
+            let points = std::mem::take(&mut self.analysis.pending);
+            self.add_annotation(contomo_core::AnnotationShape::Curve(points));
+        }
+    }
+
+    fn add_annotation(&mut self, shape: contomo_core::AnnotationShape) {
+        self.analysis.pending.clear();
+        let Some(target) = self.analysis_target() else {
+            return;
+        };
+        let note = contomo_core::Annotation {
+            kind: self.analysis.kind,
+            shape,
+            note: String::new(),
+            target,
+            placed_with: self.calibration,
+        };
+        self.send(Command::AddAnnotation(Box::new(note)));
+    }
+
+    /// 분석 화면이 보는 데이터에 붙은 주석과 그 번호
+    pub fn shown_annotations(&self) -> Vec<(usize, &contomo_core::Annotation)> {
+        let target = self.analysis_target();
+        self.annotations
+            .iter()
+            .enumerate()
+            .filter(|(_, note)| Some(note.target) == target)
+            .collect()
+    }
+
+    /// 목록에서 주석을 고른다. 커서가 그 주석으로 간다.
+    pub fn select_annotation(&mut self, index: usize) {
+        let Some(note) = self.annotations.get(index) else {
+            return;
+        };
+        self.analysis.selected = Some(index);
+        self.analysis.note = note.note.clone();
+        let anchor = note.shape_under(&self.calibration).anchor();
+        if let Some(shown) = self.analysis_shown() {
+            self.analysis.cursor = shown.volume().grid().nearest(anchor);
+        }
+    }
+
+    /// 주석의 측정값. 지금의 교정에서의 모양으로 잰다.
+    pub fn measure_of(&self, index: usize) -> Option<contomo_dsp::Measure> {
+        let note = self.annotations.get(index)?;
+        let shown = self.analysis_shown()?;
+        let shape = note.shape_under(&self.calibration);
+        Some(contomo_dsp::measure_shape(&shape, shown.volume()))
+    }
+
+    /// 지금 보는 볼륨의 두께 지도: 격자, 열마다의 판독, 열을 덮은 칸의 수(맵일 때만)
+    pub fn thickness_source(&self) -> Option<ThicknessSource> {
+        match self.shown_3d()? {
+            Shown3d::Live(view, _) => Some((*view.volume.grid(), Arc::new(view.map.clone()), None)),
+            Shown3d::Map(volume, _) => {
+                let view = self.map.view.as_ref()?;
+                Some((
+                    *volume.grid(),
+                    Arc::clone(view.thickness.as_ref()?),
+                    Some(Arc::clone(&view.coverage)),
+                ))
+            }
+        }
+    }
+
     /// 3D 뷰에 보일 볼륨. 맵 화면에서는 합성 볼륨, 그 밖에서는 실시간 볼륨이다.
     pub fn shown_3d(&self) -> Option<Shown3d> {
+        if self.tab == Tab::Analysis {
+            return self.analysis_shown();
+        }
         if self.tab == Tab::Map {
             let view = self.map.view.as_ref()?;
             return Some(Shown3d::Map(
@@ -613,11 +1021,18 @@ impl AppState {
                 view.version,
             ));
         }
-        self.live.volume.clone().map(Shown3d::Live)
+        let version = self.live.volume_version;
+        self.live
+            .volume
+            .clone()
+            .map(|view| Shown3d::Live(view, version))
     }
 
     /// 3D 뷰에 표식으로 보일 커서의 좌표. 맵 화면에서는 지금 칸의 가운데다.
     pub fn cursor_3d(&self) -> Option<Position> {
+        if self.tab == Tab::Analysis {
+            return self.analysis_cursor();
+        }
         if self.tab != Tab::Map {
             return self.cursor_position();
         }
@@ -631,6 +1046,13 @@ impl AppState {
             .and_then(Reading::thickness)
             .unwrap_or((min.z + max.z) * 0.5);
         Some(Position { x, y, z })
+    }
+
+    /// 편집한 프로젝트 정보를 엔진에 보낸다. 바뀐 것이 없으면 보내지 않는다.
+    pub fn commit_info(&mut self) {
+        if self.info_input != self.details.info {
+            self.send(Command::SetProjectInfo(self.info_input.clone()));
+        }
     }
 
     /// 격자 정의를 쓸 수 있는 범위로 자른다.
@@ -648,6 +1070,11 @@ impl AppState {
         self.device = device;
         self.device_model = model;
         self.close_map();
+        self.annotations.clear();
+        self.analysis = AnalysisPanel::default();
+        self.elements = None;
+        self.gather.shown = None;
+        self.health = None;
         self.source = None;
         self.scans.clear();
         self.readings.clear();
@@ -721,6 +1148,28 @@ impl AppState {
     /// 처리 조건을 바꿨다.
     pub fn commit_processing(&mut self) {
         self.send(Command::SetProcessing(self.processing));
+    }
+
+    /// 모아 보기를 켜거나 끄고 송신 소자를 바꾼다. 엔진이 지금 프레임의 모아 보기를 보낸다.
+    pub fn set_gather(&mut self, on: bool, tx: u16) {
+        self.gather.on = on;
+        self.gather.tx = tx;
+        if !on {
+            self.gather.shown = None;
+        }
+        self.send(Command::SetGather(on.then_some(tx)));
+    }
+
+    /// 기준 A 하나로 음속만 다시 구하게 한다(CAL-05). 영점 시간은 지금 값을 그대로 둔다.
+    pub fn request_one_thickness(&mut self) -> bool {
+        let a = self.references[0];
+        match a.scan {
+            Some(scan) => {
+                self.send(Command::CalibrateOneThickness(scan, a.thickness));
+                true
+            }
+            None => false,
+        }
     }
 
     /// 두 기준이 모두 담겼으면 두 두께 교정을 요청한다(CAL-02).
@@ -815,6 +1264,7 @@ impl AppState {
             self.live.interval_s = Some((now - before).as_secs_f32());
         }
         self.live.volume = Some(view);
+        self.live.volume_version += 1;
         self.refresh_slices();
     }
 

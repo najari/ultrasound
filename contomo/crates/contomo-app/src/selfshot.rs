@@ -13,6 +13,7 @@
 //! | `CONTOMO_SHOT_CUT` | `x`, `y`, `z`. 절단면 |
 //! | `CONTOMO_SHOT_GATHER` | 송신 소자 번호(1부터). 파형 화면을 전체 파형 모아 보기로 바꾼다(UI-12) |
 //! | `CONTOMO_SHOT_LAYOUT` | `standard`, `large3d`, `slices`. 뷰 배치(UI-11). 끝낼 때 원래 배치로 되돌린다 |
+//! | `CONTOMO_SHOT_SIZE` | `너비x높이`(논리 픽셀, 예: `1400x2000`). 창 크기. 긴 설정 화면을 끝까지 찍을 때 쓴다 |
 //! | `CONTOMO_SHOT_SPIN` | 초. 그림을 받기 전에 이 시간 동안 3D 뷰를 돌리고, 프레임 간격을 `<PNG 이름>.txt`에 적는다(AT-09) |
 
 use std::path::PathBuf;
@@ -39,6 +40,8 @@ pub(crate) struct SelfShot {
     /// 모아 보기의 송신 소자(0부터)
     gather: Option<u16>,
     layout: Option<ViewLayout>,
+    /// 창 크기(논리 픽셀)
+    size: Option<egui::Vec2>,
     /// 시작하기 전의 배치. 끝낼 때 되돌려 저장되는 설정을 바꾸지 않는다.
     previous_layout: Option<ViewLayout>,
     /// 3D 뷰를 돌릴 시간
@@ -99,6 +102,10 @@ impl SelfShot {
                 "large3d" => Some(ViewLayout::Large3d),
                 "slices" => Some(ViewLayout::SlicesOnly),
                 _ => None,
+            }),
+            size: var("CONTOMO_SHOT_SIZE").and_then(|v| {
+                let (w, h) = v.split_once('x')?;
+                Some(egui::vec2(w.parse().ok()?, h.parse().ok()?))
             }),
             previous_layout: None,
             spin: var("CONTOMO_SHOT_SPIN")
@@ -175,6 +182,9 @@ impl SelfShot {
 
         if !self.started {
             self.started = true;
+            if let Some(size) = self.size {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+            }
             if let Some(layout) = self.layout {
                 self.previous_layout = Some(state.settings.layout);
                 state.settings.layout = layout;

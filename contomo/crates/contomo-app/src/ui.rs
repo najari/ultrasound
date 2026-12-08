@@ -1643,7 +1643,8 @@ fn settings(ui: &mut egui::Ui, state: &mut AppState, lang: Lang) {
     section(ui, tr(lang, Key::SetLog));
     match &state.log_dir {
         Some(dir) => {
-            value_row(ui, tr(lang, Key::LogFolder), &dir.display().to_string());
+            // 넓은 설정 화면에서 오른쪽 끝에 붙이면 이름과 멀어진다. 글꼴 줄처럼 이어 쓴다.
+            ui.label(format!("{}: {}", tr(lang, Key::LogFolder), dir.display()));
             ui.small(tr(lang, Key::LogNote));
             if ui.button(tr(lang, Key::LogExport)).clicked() {
                 state.outbox.push(Action::ExportLog);

@@ -254,5 +254,5 @@ fn ui_09_annotations_and_auto_calibration_need_suitable_data() {
     // 자동 교정은 어레이로 잰 스캔에서만 된다
     send(Command::AutoCalibrate);
     let seen = wait_for(&engine, |e| matches!(e, Event::Failed(_)));
-    assert!(matches!(seen.last(), Some(Event::Failed(reason)) if reason.contains("어레이")));
+    assert!(matches!(seen.last(), Some(Event::Failed(reason)) if reason.ko.contains("어레이")));
 }

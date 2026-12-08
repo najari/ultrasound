@@ -15,9 +15,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use contomo_core::{
-    AnalyticFrame, Annotation, AnnotationKind, Calibration, CalibrationRecord, Hertz, Meters,
-    ProbeGeometry, Project, ProjectInfo, RawFrame, ScanPlacement, Seconds, ThicknessReference,
-    Volume, VolumeGrid,
+    AnalyticFrame, Annotation, AnnotationKind, Calibration, CalibrationRecord, Explain, Hertz,
+    Message, Meters, ProbeGeometry, Project, ProjectInfo, RawFrame, ScanPlacement, Seconds,
+    ThicknessReference, Volume, VolumeGrid,
 };
 use contomo_device::{
     AcqMode, AcquisitionLimits, AcquisitionParams, Device, DeviceError, DeviceInfo, Health,
@@ -177,11 +177,36 @@ pub fn default_work_root() -> PathBuf {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LinkState {
     /// 연결이 끊겼다. 다시 연결하는 중이다.
-    Lost(String),
+    Lost(Message),
     /// 몇 번째 시도에 다시 연결됐다.
     Restored { attempt: u32 },
     /// 정한 횟수만큼 해 보았으나 연결하지 못했다.
-    GaveUp(String),
+    GaveUp(Message),
+}
+
+/// 사람이 한 조작을 동작 기록에 남긴다(NFR-13). 파일은 이름만, 프로젝트 정보와 메모는 글
+/// 없이 적는다. 값을 끌어 바꾸는 명령(처리 조건, 고른 스캔 등)은 너무 잦아 남기지 않는다.
+fn log_command(command: &Command) {
+    use crate::activity::file_name;
+    match command {
+        Command::Open(path) => tracing::info!("열기: {}", file_name(path)),
+        Command::Save(path) => tracing::info!("저장: {}", file_name(path)),
+        Command::UseSimulator(probe) => tracing::info!("시뮬레이터: {probe:?}"),
+        Command::Connect(address) => tracing::info!("장치 연결: {address}"),
+        Command::SaveFrame => tracing::info!("프레임 저장"),
+        Command::Record(on) => tracing::info!("모두 저장: {on}"),
+        Command::Play => tracing::info!("측정 시작"),
+        Command::Pause => tracing::info!("측정 정지"),
+        Command::CalibrateTwoThickness(_) => tracing::info!("두 두께 교정"),
+        Command::CalibrateOneThickness(..) => tracing::info!("한 두께 교정"),
+        Command::AutoCalibrate => tracing::info!("자동 교정"),
+        Command::DefineMap(_) => tracing::info!("맵 격자 정의"),
+        Command::MapMeasure => tracing::info!("맵 칸 측정"),
+        Command::AddAnnotation(_) => tracing::info!("주석 추가"),
+        Command::DeleteAnnotation(_) => tracing::info!("주석 삭제"),
+        Command::SetProjectInfo(_) => tracing::info!("프로젝트 정보 바꿈"),
+        _ => {}
+    }
 }
 
 /// 화면이 보내는 명령
@@ -319,7 +344,7 @@ pub enum Event {
     /// 고른 스캔(실시간이면 지금의 측정)이 쓰는 교정 기록
     Calibrated(CalibrationRecord),
     /// 자동 교정이 값을 내지 못해 앞의 값을 그대로 쓴다. `None`이면 경고가 풀렸다.
-    CalibrationWarning(Option<String>),
+    CalibrationWarning(Option<Message>),
     Backend(Backend),
     Playback {
         playing: bool,
@@ -366,7 +391,7 @@ pub enum Event {
     /// 맵을 다시 합성하는 중이면 `(넣은 칸, 전체 칸)`, 끝났으면 `None`
     MapProgress(Option<(usize, usize)>),
     Saved(PathBuf),
-    Failed(String),
+    Failed(Message),
 }
 
 /// 보고서에 넣을 프로젝트의 정보
@@ -507,7 +532,7 @@ enum DeviceNote {
     Health(Health),
     /// 한 프레임 측정의 결과
     Shot(Arc<RawFrame>),
-    ShotFailed(String),
+    ShotFailed(Message),
 }
 
 /// 장치의 배터리와 온도를 묻는 간격
@@ -543,7 +568,7 @@ enum DeviceMessage {
     Frame(Arc<RawFrame>),
     /// 끝까지 재생했다
     Finished,
-    Failed(String),
+    Failed(Message),
 }
 
 fn device_thread(commands: &Receiver<DeviceCommand>, link: &DeviceLink) {
@@ -634,8 +659,8 @@ fn device_thread(commands: &Receiver<DeviceCommand>, link: &DeviceLink) {
                     playing = false;
                     let note = match src.map(|src| take_shot(src, link.reconnect_wait)) {
                         Some(Ok(frame)) => DeviceNote::Shot(Arc::new(frame)),
-                        Some(Err(e)) => DeviceNote::ShotFailed(e.to_string()),
-                        None => DeviceNote::ShotFailed(DeviceError::NotStarted.to_string()),
+                        Some(Err(e)) => DeviceNote::ShotFailed(Message::of(&e)),
+                        None => DeviceNote::ShotFailed(Message::of(&DeviceError::NotStarted)),
                     };
                     if link.notes.send(note).is_err() {
                         return;
@@ -645,7 +670,7 @@ fn device_thread(commands: &Receiver<DeviceCommand>, link: &DeviceLink) {
                 _ => Ok(()),
             };
             if let Err(e) = result
-                && !send(DeviceMessage::Failed(e.to_string()))
+                && !send(DeviceMessage::Failed(Message::of(&e)))
             {
                 return;
             }
@@ -699,7 +724,7 @@ fn device_thread(commands: &Receiver<DeviceCommand>, link: &DeviceLink) {
                     Ok(attempt) => LinkState::Restored { attempt },
                     Err(e) => {
                         playing = false;
-                        LinkState::GaveUp(e.to_string())
+                        LinkState::GaveUp(Message::of(&e))
                     }
                 };
                 stats = tcp.stats();
@@ -717,7 +742,7 @@ fn device_thread(commands: &Receiver<DeviceCommand>, link: &DeviceLink) {
             }
             Err(e) => {
                 playing = false;
-                DeviceMessage::Failed(e.to_string())
+                DeviceMessage::Failed(Message::of(&e))
             }
         };
         if !send(message) {
@@ -839,8 +864,10 @@ impl Processing {
         (self.wake)();
     }
 
-    fn fail(&mut self, reason: impl ToString) {
-        self.emit(Event::Failed(reason.to_string()));
+    fn fail(&mut self, reason: impl Explain) {
+        let reason = Message::of(&reason);
+        tracing::warn!("실패: {}", crate::activity::scrub(&reason.ko));
+        self.emit(Event::Failed(reason));
     }
 
     fn run(
@@ -897,6 +924,7 @@ impl Processing {
             DeviceNote::Stats(stats) => self.emit(Event::LinkStats(stats)),
             DeviceNote::Health(health) => self.emit(Event::Health(health)),
             DeviceNote::Link(state) => {
+                tracing::info!("장치 연결: {state:?}");
                 let gave_up = matches!(state, LinkState::GaveUp(_));
                 self.emit(Event::Link(state));
                 if gave_up {
@@ -919,6 +947,7 @@ impl Processing {
         if needs_data && !has_data {
             return;
         }
+        log_command(&command);
         match command {
             Command::Open(path) => self.open(&path),
             Command::Save(path) => self.save(&path),
@@ -1084,7 +1113,10 @@ impl Processing {
             Err(reason) => return self.fail(reason),
         };
         let Some(first) = project.scans.first() else {
-            return self.fail(format!("{}: 스캔이 없다", path.display()));
+            return self.fail(Message::prefixed(
+                path.display(),
+                &Message::new("스캔이 없다", "the file has no scans"),
+            ));
         };
         let frames = project.scans.iter().map(|s| s.frame.clone()).collect();
         let device = match ReplayDevice::new(frames, first.geometry.clone(), self.rate_hz) {
@@ -1105,7 +1137,7 @@ impl Processing {
                 scan.calibration.get_or_insert(shared);
             }
         }
-        let scans = project
+        let scans: Vec<ScanSummary> = project
             .scans
             .iter()
             .map(|s| ScanSummary {
@@ -1121,6 +1153,7 @@ impl Processing {
         self.playing = false;
         self.stop_recording();
         self.tell_device(DeviceCommand::Load(Box::new(Source::Replay(device))));
+        tracing::info!("열었다: 스캔 {}개", scans.len());
         self.emit(Event::Loaded {
             source: path.to_owned(),
             scans,
@@ -1197,7 +1230,7 @@ impl Processing {
     fn connect(&mut self, address: &str) {
         let mut device = match LinkDevice::connect(address) {
             Ok(device) => device,
-            Err(reason) => return self.fail(format!("{address}: {reason}")),
+            Err(reason) => return self.fail(Message::prefixed(address, &Message::of(&reason))),
         };
         let address = &device.address();
         let info = device.info().clone();
@@ -1207,6 +1240,11 @@ impl Processing {
         }
         self.begin_live(&info);
         self.tell_device(DeviceCommand::Load(Box::new(Source::Link(device))));
+        tracing::info!(
+            "연결했다: {} · 쌍 {}",
+            info.model,
+            info.geometry.pair_count()
+        );
         self.emit(Event::Connected {
             address: address.to_owned(),
             model: info.model,
@@ -1222,10 +1260,16 @@ impl Processing {
     /// 지금 보는 프레임을 그때의 교정과 함께 스캔으로 저장한다(UI-05).
     fn save_frame(&mut self) {
         let Some(live) = &self.live else {
-            return self.fail("실시간 측정에서만 프레임을 저장한다");
+            return self.fail(Message::new(
+                "실시간 측정에서만 프레임을 저장한다",
+                "Frames are saved only during live measurement",
+            ));
         };
         let Some(frame) = live.raw.clone() else {
-            return self.fail("저장할 프레임이 아직 없다. 측정을 시작한 뒤 저장한다");
+            return self.fail(Message::new(
+                "저장할 프레임이 아직 없다. 측정을 시작한 뒤 저장한다",
+                "There is no frame to save yet. Start measuring, then save",
+            ));
         };
         let record = live.record;
         self.tell_store(StoreCommand::Scan { frame, record });
@@ -1234,7 +1278,10 @@ impl Processing {
     /// 받는 프레임을 모두 저장하기 시작하거나 그만둔다.
     fn record(&mut self, on: bool) {
         let Some(record) = self.live.as_ref().map(|live| live.record) else {
-            return self.fail("실시간 측정에서만 프레임을 저장한다");
+            return self.fail(Message::new(
+                "실시간 측정에서만 프레임을 저장한다",
+                "Frames are saved only during live measurement",
+            ));
         };
         self.tell_store(StoreCommand::Calibration(record));
         if self.recording.swap(on, Ordering::SeqCst) != on {
@@ -1252,10 +1299,16 @@ impl Processing {
             return self.redefine_map_for_store();
         }
         let Some(project) = &self.project else {
-            return self.fail("저장할 프로젝트가 없다");
+            return self.fail(Message::new(
+                "저장할 프로젝트가 없다",
+                "There is no project to save",
+            ));
         };
         match contomo_io::save_project(path, project) {
-            Ok(()) => self.emit(Event::Saved(path.to_owned())),
+            Ok(()) => {
+                tracing::info!("저장했다");
+                self.emit(Event::Saved(path.to_owned()))
+            }
             Err(reason) => self.fail(reason),
         }
     }
@@ -1344,7 +1397,7 @@ impl Processing {
             match read_scans(scans, |_| band, &calibration, &thickness) {
                 Ok(part) => readings.extend(part),
                 Err(reason) => {
-                    failure = Some(reason.to_string());
+                    failure = Some(Message::of(&reason));
                     break;
                 }
             }
@@ -1362,11 +1415,11 @@ impl Processing {
         raw: &[i16],
         sample_rate: Hertz,
         calibration: &Calibration,
-    ) -> Result<TraceView, String> {
+    ) -> Result<TraceView, Message> {
         let band = self.params.single_band(calibration);
         let mut pre =
-            Preprocessor::new(raw.len(), sample_rate, &band).map_err(|e| e.to_string())?;
-        let trace = pre.process(raw).map_err(|e| e.to_string())?;
+            Preprocessor::new(raw.len(), sample_rate, &band).map_err(|e| Message::of(&e))?;
+        let trace = pre.process(raw).map_err(|e| Message::of(&e))?;
         Ok(TraceView {
             index,
             sample_rate,
@@ -1477,31 +1530,37 @@ impl Processing {
             .filter(|scan| scan.frame.n_pairs() > 1)
             .map(|scan| (scan.frame.clone(), scan.geometry.clone()))
         else {
-            return self.fail("자동 교정은 어레이로 잰 스캔에서만 한다. 스캔을 고른 뒤 다시 한다");
+            return self.fail(Message::new("자동 교정은 어레이로 잰 스캔에서만 한다. 스캔을 고른 뒤 다시 한다", "Automatic calibration needs a scan measured with an array. Choose such a scan and try again"));
         };
         let plain = FrameParams {
             band: self.params.band(),
             direct_mute: None,
         };
         let found = preprocess_frame(&frame, &geometry, &plain)
-            .map_err(|e| e.to_string())
+            .map_err(|e| Message::of(&e))
             .and_then(|analytic| {
                 calibrate_surface_wave(&analytic, &geometry, &SurfaceWaveParams::default())
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| Message::of(&e))
             });
         match found {
             Ok(calibration) => {
                 self.set_calibration(calibration);
                 self.start_rebuild();
             }
-            Err(reason) => self.fail(format!("자동 교정이 값을 내지 못했다: {reason}")),
+            Err(reason) => self.fail(
+                Message::new(
+                    "자동 교정이 값을 내지 못했다",
+                    "Automatic calibration gave no value",
+                )
+                .then(&reason),
+            ),
         }
     }
 
     /// 프로젝트의 주석을 고치고 화면에 알린다.
     fn edit_annotations(&mut self, edit: impl FnOnce(&mut Vec<Annotation>)) {
         let Some(project) = &mut self.project else {
-            return self.fail("주석은 연 프로젝트에 붙인다. 측정을 프로젝트로 저장한 뒤 연다");
+            return self.fail(Message::new("주석은 연 프로젝트에 붙인다. 측정을 프로젝트로 저장한 뒤 연다", "Annotations belong to an open project. Save the measurement as a project, then open it"));
         };
         let before = project.annotations.clone();
         edit(&mut project.annotations);
@@ -1580,7 +1639,7 @@ impl Processing {
         }
     }
 
-    fn try_process_live(&mut self, raw: &RawFrame) -> Result<(), String> {
+    fn try_process_live(&mut self, raw: &RawFrame) -> Result<(), Message> {
         let Some(geometry) = self.live.as_ref().map(|l| l.geometry.clone()) else {
             return Ok(());
         };
@@ -1594,7 +1653,7 @@ impl Processing {
             band: self.params.band(),
             direct_mute: None,
         };
-        let mut frame = preprocess_frame(raw, &geometry, &plain).map_err(|e| e.to_string())?;
+        let mut frame = preprocess_frame(raw, &geometry, &plain).map_err(|e| Message::of(&e))?;
 
         // 자동 교정(CAL-03): 값을 내지 못하면 앞의 값을 그대로 쓰고 경고한다
         if self.params.auto_velocity {
@@ -1617,13 +1676,13 @@ impl Processing {
                     if let Some(live) = &mut self.live {
                         live.warned = true;
                     }
-                    self.emit(Event::CalibrationWarning(Some(reason.to_string())));
+                    self.emit(Event::CalibrationWarning(Some(Message::of(&reason))));
                 }
             }
         }
         let calibration = self.current_calibration();
         if let Some(mute) = self.params.direct_mute(&calibration) {
-            mute_direct(&mut frame, &geometry, &mute).map_err(|e| e.to_string())?;
+            mute_direct(&mut frame, &geometry, &mute).map_err(|e| Message::of(&e))?;
         }
         let preprocess_ms = started.elapsed().as_secs_f32() * 1e3;
 
@@ -1658,7 +1717,7 @@ impl Processing {
         geometry: &ProbeGeometry,
         calibration: &Calibration,
         planar: bool,
-    ) -> Result<(Volume, bool), String> {
+    ) -> Result<(Volume, bool), Message> {
         if matches!(self.gpu, Gpu::Untried) {
             let made = if self.options.allow_gpu {
                 GpuReconstructor::new().ok()
@@ -1682,7 +1741,7 @@ impl Processing {
         let grid_of = |voxel: Meters| {
             // 선형 어레이는 Y 방향을 가르지 못한다. 얇은 한 장만 계산한다.
             let height = if planar { GRID_HEIGHT } else { voxel * 2.0 };
-            VolumeGrid::covering(GRID_WIDTH, height, depth, voxel).map_err(|e| e.to_string())
+            VolumeGrid::covering(GRID_WIDTH, height, depth, voxel).map_err(|e| Message::of(&e))
         };
         if let Gpu::Ready(gpu) = &mut self.gpu {
             let grid = grid_of(self.params.voxel)?;
@@ -1701,7 +1760,7 @@ impl Processing {
         let grid = grid_of(coarse)?;
         reconstruct_cpu(frame, geometry, calibration, &grid)
             .map(|volume| (volume, false))
-            .map_err(|e| e.to_string())
+            .map_err(|e| Message::of(&e))
     }
 
     /// 탐촉자 한 쌍의 실시간 프레임: 파형과 두께 판독 하나를 낸다.
@@ -1709,7 +1768,7 @@ impl Processing {
         &mut self,
         raw: &RawFrame,
         geometry: &ProbeGeometry,
-    ) -> Result<(), String> {
+    ) -> Result<(), Message> {
         let calibration = self.current_calibration();
         let Some(samples) = raw.pair(0) else {
             return Ok(());
@@ -1737,22 +1796,28 @@ impl Processing {
         &self,
         index: usize,
         thickness: Meters,
-    ) -> Result<(ThicknessReference, Meters), String> {
+    ) -> Result<(ThicknessReference, Meters), Message> {
         let Some(project) = &self.project else {
-            return Err("교정은 저장한 스캔으로 한다".to_owned());
+            return Err(Message::new(
+                "교정은 저장한 스캔으로 한다",
+                "Calibration uses saved scans",
+            ));
         };
         let Some(scan) = project.scans.get(index) else {
-            return Err(format!("스캔 {}이 없다", index + 1));
+            return Err(Message::new(
+                format!("스캔 {}이 없다", index + 1),
+                format!("There is no scan {}", index + 1),
+            ));
         };
         let band = self.params.band();
         let echo = scan
             .frame
             .pair(0)
-            .ok_or_else(|| "파형이 없다".to_owned())
+            .ok_or_else(|| Message::new("파형이 없다", "there is no waveform"))
             .and_then(|raw| {
                 let mut pre = Preprocessor::new(raw.len(), scan.frame.sample_rate(), &band)
-                    .map_err(|e| e.to_string())?;
-                let envelope = pre.process(raw).map_err(|e| e.to_string())?.envelope();
+                    .map_err(|e| Message::of(&e))?;
+                let envelope = pre.process(raw).map_err(|e| Message::of(&e))?.envelope();
                 // 영점 시간을 모르는 것으로 보고 표본 0번에서 불감대만큼 지난 뒤부터 찾는다
                 find_echo(
                     &envelope,
@@ -1760,9 +1825,14 @@ impl Processing {
                     Seconds::ZERO,
                     self.params.dead_time,
                 )
-                .ok_or_else(|| "불감대 뒤에 에코가 없다".to_owned())
+                .ok_or_else(|| {
+                    Message::new(
+                        "불감대 뒤에 에코가 없다",
+                        "there is no echo after the dead time",
+                    )
+                })
             })
-            .map_err(|reason| format!("{}: {reason}", scan.label))?;
+            .map_err(|reason| Message::prefixed(&scan.label, &reason))?;
         Ok((
             ThicknessReference {
                 thickness,
@@ -1801,15 +1871,16 @@ impl Processing {
 }
 
 /// 파일을 읽어 프로젝트로 만든다. 확장자로 종류를 가린다.
-fn load(path: &Path) -> Result<Project, String> {
+fn load(path: &Path) -> Result<Project, Message> {
     let extension = path
         .extension()
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase);
     match extension.as_deref() {
-        Some("contomo") => contomo_io::open_project(path).map_err(|e| e.to_string()),
+        Some("contomo") => contomo_io::open_project(path).map_err(|e| Message::of(&e)),
         Some("csv" | "npy") => {
-            let scans = contomo_io::pk266::import(path, Meters::ZERO).map_err(|e| e.to_string())?;
+            let scans =
+                contomo_io::pk266::import(path, Meters::ZERO).map_err(|e| Message::of(&e))?;
             Ok(Project {
                 info: ProjectInfo {
                     name: path
@@ -1824,9 +1895,12 @@ fn load(path: &Path) -> Result<Project, String> {
                 annotations: Vec::new(),
             })
         }
-        _ => Err(format!(
-            "{}: .contomo, .csv, .npy 파일만 열 수 있다",
-            path.display()
+        _ => Err(Message::prefixed(
+            path.display(),
+            &Message::new(
+                ".contomo, .csv, .npy 파일만 열 수 있다",
+                "only .contomo, .csv and .npy files can be opened",
+            ),
         )),
     }
 }

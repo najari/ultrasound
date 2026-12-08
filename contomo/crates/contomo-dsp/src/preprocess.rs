@@ -64,6 +64,22 @@ pub enum PreprocessError {
     LengthMismatch { expected: usize, actual: usize },
 }
 
+impl contomo_core::Explain for PreprocessError {
+    fn english(&self) -> String {
+        match self {
+            Self::EmptySignal => "The signal is empty.".to_string(),
+            Self::BadBand { low, high, nyquist } => format!(
+                "The passband {low}–{high} Hz is not between 0 and the Nyquist frequency {nyquist} Hz."
+            ),
+            Self::BadOrder => "The filter order must be at least 1.".to_string(),
+            Self::BadMute => "The surface-wave mute interval is negative.".to_string(),
+            Self::LengthMismatch { expected, actual } => format!(
+                "There are {actual} samples, but the preprocessor was prepared for {expected}."
+            ),
+        }
+    }
+}
+
 /// 전처리한 파형 하나
 #[derive(Clone, Debug, PartialEq)]
 pub struct Trace {

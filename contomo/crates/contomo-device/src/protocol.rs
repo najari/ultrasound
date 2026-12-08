@@ -10,8 +10,11 @@
 //!   serde 자료형을 postcard로 직렬화한 것이다.
 //! - `CTWF`: 파형 패킷. 송신 한 번에 모든 수신 채널이 받은 파형이다.
 
+// 두 언어 문장. 이 모듈의 `Message`는 프로토콜 메시지다.
+use contomo_core::Message as Text;
 use contomo_core::{
-    Element, Hertz, Meters, Pair, PairSet, Position, ProbeGeometry, RawFrame, Seconds, WaveMode,
+    Element, Explain, Hertz, Meters, Pair, PairSet, Position, ProbeGeometry, RawFrame, Seconds,
+    WaveMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -43,13 +46,40 @@ pub enum ProtocolError {
     #[error("메시지 길이 {0}바이트는 받을 수 없다")]
     BadLength(usize),
     #[error("메시지의 내용을 해석하지 못했다: {0}")]
-    Malformed(String),
+    Malformed(Text),
     #[error(
         "장치의 프로토콜 주 버전 {found}이 이 프로그램의 {supported}와 다르다. 펌웨어를 갱신해야 한다"
     )]
     VersionMismatch { found: u16, supported: u16 },
     #[error("파형 패킷이 배열 기하와 맞지 않는다: {0}")]
-    UnexpectedPacket(String),
+    UnexpectedPacket(Text),
+}
+
+impl Explain for ProtocolError {
+    fn english(&self) -> String {
+        match self {
+            Self::BadCrc => "The message CRC does not match.".to_string(),
+            Self::BadMagic => "The message type is unknown.".to_string(),
+            Self::BadLength(length) => {
+                format!("A message length of {length} bytes cannot be accepted.")
+            }
+            Self::Malformed(reason) => {
+                format!("Could not interpret the message content: {}", reason.en)
+            }
+            Self::VersionMismatch { found, supported } => format!(
+                "The device's major protocol version {found} differs from this program's {supported}. Update the firmware."
+            ),
+            Self::UnexpectedPacket(reason) => format!(
+                "The waveform packet does not match the array geometry: {}",
+                reason.en
+            ),
+        }
+    }
+}
+
+/// postcard가 만든 오류. 그 문장을 두 언어에 그대로 쓴다.
+fn malformed(e: postcard::Error) -> ProtocolError {
+    ProtocolError::Malformed(Text::same(e.to_string()))
 }
 
 /// PC가 장치에 보내는 요청
@@ -237,7 +267,7 @@ impl WireInfo {
             WaveMode::Longitudinal
         };
         let geometry = ProbeGeometry::new(elements, pairs, wave, Hertz::new(self.nominal_freq_hz))
-            .map_err(|e| ProtocolError::Malformed(e.to_string()))?;
+            .map_err(|e| ProtocolError::Malformed(Text::of(&e)))?;
         let (lo, hi) = (
             AcquisitionParams::from(&self.limits.0),
             AcquisitionParams::from(&self.limits.1),
@@ -365,7 +395,6 @@ fn wave_payload(p: &WavePacket) -> Vec<u8> {
 
 /// 메시지의 내용(틀의 길이와 CRC를 뺀 것)을 만든다.
 fn payload_of(message: &Message) -> Result<Vec<u8>, ProtocolError> {
-    let malformed = |e: postcard::Error| ProtocolError::Malformed(e.to_string());
     Ok(match message {
         Message::Wave(packet) => wave_payload(packet),
         Message::Request(request) => {
@@ -399,7 +428,10 @@ pub fn encode(message: &Message) -> Result<Vec<u8>, ProtocolError> {
 
 fn decode_wave(payload: &[u8]) -> Result<WavePacket, ProtocolError> {
     if payload.len() < WAVE_HEADER {
-        return Err(ProtocolError::Malformed("파형 머리말이 짧다".to_owned()));
+        return Err(ProtocolError::Malformed(Text::new(
+            "파형 머리말이 짧다",
+            "the waveform header is too short",
+        )));
     }
     let u16_at = |at: usize| u16::from_le_bytes([payload[at], payload[at + 1]]);
     let u32_at = |at: usize| {
@@ -410,10 +442,11 @@ fn decode_wave(payload: &[u8]) -> Result<WavePacket, ProtocolError> {
             payload[at + 3],
         ])
     };
-    if u16_at(4) != WAVE_VERSION {
-        return Err(ProtocolError::Malformed(format!(
-            "파형 패킷 버전 {}은 모른다",
-            u16_at(4)
+    let version = u16_at(4);
+    if version != WAVE_VERSION {
+        return Err(ProtocolError::Malformed(Text::new(
+            format!("파형 패킷 버전 {version}은 모른다"),
+            format!("waveform packet version {version} is unknown"),
         )));
     }
     let mut timestamp = [0u8; 8];
@@ -421,9 +454,12 @@ fn decode_wave(payload: &[u8]) -> Result<WavePacket, ProtocolError> {
     let (n_rx, n_samples) = (u16_at(20), u32_at(22));
     let body = &payload[WAVE_HEADER..];
     if body.len() as u64 != u64::from(n_rx) * u64::from(n_samples) * 2 {
-        return Err(ProtocolError::Malformed(format!(
-            "표본이 {}바이트인데 {n_rx}채널 × {n_samples}표본이라고 적혀 있다",
-            body.len()
+        let bytes = body.len();
+        return Err(ProtocolError::Malformed(Text::new(
+            format!("표본이 {bytes}바이트인데 {n_rx}채널 × {n_samples}표본이라고 적혀 있다"),
+            format!(
+                "the samples are {bytes} bytes, but the header says {n_rx} channels × {n_samples} samples"
+            ),
         )));
     }
     let (pairs, _) = body.as_chunks::<2>();
@@ -442,7 +478,6 @@ fn decode_wave(payload: &[u8]) -> Result<WavePacket, ProtocolError> {
 }
 
 fn decode_payload(payload: &[u8]) -> Result<Message, ProtocolError> {
-    let malformed = |e: postcard::Error| ProtocolError::Malformed(e.to_string());
     match payload.get(..4) {
         Some(magic) if magic == MAGIC_WAVE => decode_wave(payload).map(Message::Wave),
         Some(magic) if magic == MAGIC_CONTROL => match payload.get(4) {
@@ -614,7 +649,10 @@ impl SerialDecoder {
                 continue;
             }
             let decoded = match cobs_decode(frame) {
-                None => Err(ProtocolError::Malformed("COBS 틀이 깨졌다".to_owned())),
+                None => Err(ProtocolError::Malformed(Text::new(
+                    "COBS 틀이 깨졌다",
+                    "the COBS frame is broken",
+                ))),
                 Some(raw) if raw.len() < 8 => Err(ProtocolError::BadLength(raw.len())),
                 Some(raw) => {
                     let (payload, crc) = raw.split_at(raw.len() - 4);
@@ -697,19 +735,26 @@ impl FrameAssembler {
 
     /// 패킷 하나를 넣는다. 프레임이 다 모이면 그 프레임을 돌려준다.
     pub fn push(&mut self, packet: &WavePacket) -> Result<Option<RawFrame>, ProtocolError> {
-        let unexpected = |reason: String| Err(ProtocolError::UnexpectedPacket(reason));
+        let unexpected =
+            |ko: String, en: String| Err(ProtocolError::UnexpectedPacket(Text::new(ko, en)));
         let tx = usize::from(packet.tx_index);
         let Some(pairs) = self.by_tx.get(tx) else {
-            return unexpected(format!("송신 소자 {tx}는 없다"));
+            return unexpected(
+                format!("송신 소자 {tx}는 없다"),
+                format!("there is no transmit element {tx}"),
+            );
         };
         if usize::from(packet.n_rx) != pairs.len() || packet.n_samples != self.n_samples {
-            return unexpected(format!(
-                "송신 {tx}: {}채널 × {}표본이 왔는데 {}채널 × {}표본이어야 한다",
-                packet.n_rx,
-                packet.n_samples,
-                pairs.len(),
-                self.n_samples
-            ));
+            let (got_rx, got_samples) = (packet.n_rx, packet.n_samples);
+            let (want_rx, want_samples) = (pairs.len(), self.n_samples);
+            return unexpected(
+                format!(
+                    "송신 {tx}: {got_rx}채널 × {got_samples}표본이 왔는데 {want_rx}채널 × {want_samples}표본이어야 한다"
+                ),
+                format!(
+                    "transmit {tx}: received {got_rx} channels × {got_samples} samples, but expected {want_rx} channels × {want_samples} samples"
+                ),
+            );
         }
         // 다른 프레임의 패킷이 오면 모으던 프레임은 빠진 송신이 있는 것이다
         if self
@@ -751,7 +796,7 @@ impl FrameAssembler {
                     .with_trigger_delay(Seconds::new(f64::from(partial.trigger_delay_ns) * 1e-9)),
             )
         })
-        .map_err(|e| ProtocolError::Malformed(e.to_string()))
+        .map_err(|e| ProtocolError::Malformed(Text::of(&e)))
     }
 }
 

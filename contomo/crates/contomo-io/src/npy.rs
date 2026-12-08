@@ -5,6 +5,8 @@
 
 use std::io::{Read, Write};
 
+use contomo_core::{Explain, Message};
+
 const MAGIC: &[u8; 6] = b"\x93NUMPY";
 
 #[derive(Debug, thiserror::Error)]
@@ -14,7 +16,7 @@ pub enum NpyError {
     #[error("npy 형식 버전 {0}.{1}은 읽지 못한다")]
     UnsupportedVersion(u8, u8),
     #[error("npy 머리말을 해석하지 못했다: {0}")]
-    BadHeader(String),
+    BadHeader(Message),
     #[error("자료형 {0}은 읽지 못한다. <i2, <f4, <f8만 받는다")]
     UnsupportedType(String),
     #[error("포트란 순서 배열은 읽지 못한다")]
@@ -27,6 +29,39 @@ pub enum NpyError {
     NotAnInt16(f64),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+}
+
+impl Explain for NpyError {
+    fn english(&self) -> String {
+        match self {
+            Self::NotNpy => "This is not an npy file.".to_string(),
+            Self::UnsupportedVersion(major, minor) => {
+                format!("npy format version {major}.{minor} cannot be read.")
+            }
+            Self::BadHeader(reason) => {
+                format!("Could not interpret the npy header: {}", reason.en)
+            }
+            Self::UnsupportedType(descr) => {
+                format!("Data type {descr} cannot be read. Only <i2, <f4 and <f8 are accepted.")
+            }
+            Self::FortranOrder => "Fortran-order arrays cannot be read.".to_string(),
+            Self::UnsupportedRank(rank) => format!(
+                "{rank}-dimensional arrays cannot be read. Only 1- and 2-dimensional arrays are accepted."
+            ),
+            Self::Truncated { rows, cols } => {
+                format!("The array size {rows} × {cols} does not match the data length.")
+            }
+            Self::NotAnInt16(value) => {
+                format!("The value {value} cannot be converted to a 16-bit integer.")
+            }
+            Self::Io(error) => error.english(),
+        }
+    }
+}
+
+/// 머리말이 잘못됐다는 오류
+fn bad_header(ko: impl Into<String>, en: impl Into<String>) -> NpyError {
+    NpyError::BadHeader(Message::new(ko, en))
 }
 
 /// 읽은 배열의 값
@@ -81,7 +116,7 @@ pub fn write_i16_2d(
     header.push_str(&" ".repeat((64 - unpadded % 64) % 64));
     header.push('\n');
     let header_len = u16::try_from(header.len())
-        .map_err(|_| NpyError::BadHeader("머리말이 너무 길다".to_owned()))?;
+        .map_err(|_| bad_header("머리말이 너무 길다", "the header is too long"))?;
 
     out.write_all(MAGIC)?;
     out.write_all(&[1, 0])?;
@@ -111,7 +146,7 @@ pub fn write_f32_3d(mut out: impl Write, shape: [usize; 3], data: &[f32]) -> Res
     header.push_str(&" ".repeat((64 - unpadded % 64) % 64));
     header.push('\n');
     let header_len = u16::try_from(header.len())
-        .map_err(|_| NpyError::BadHeader("머리말이 너무 길다".to_owned()))?;
+        .map_err(|_| bad_header("머리말이 너무 길다", "the header is too long"))?;
     out.write_all(MAGIC)?;
     out.write_all(&[1, 0])?;
     out.write_all(&header_len.to_le_bytes())?;
@@ -131,10 +166,12 @@ pub fn write_f32_3d(mut out: impl Write, shape: [usize; 3], data: &[f32]) -> Res
 /// 머리말 사전에서 `'key': ` 뒤의 값을 잘라 낸다.
 fn field<'a>(header: &'a str, key: &str) -> Result<&'a str, NpyError> {
     let pattern = format!("'{key}':");
-    let start = header
-        .find(&pattern)
-        .ok_or_else(|| NpyError::BadHeader(format!("{key} 항목이 없다")))?
-        + pattern.len();
+    let start = header.find(&pattern).ok_or_else(|| {
+        bad_header(
+            format!("{key} 항목이 없다"),
+            format!("the {key} entry is missing"),
+        )
+    })? + pattern.len();
     Ok(header[start..].trim_start())
 }
 
@@ -163,18 +200,23 @@ pub fn read(mut input: impl Read) -> Result<NpyArray, NpyError> {
     let mut header = vec![0u8; header_len];
     input.read_exact(&mut header)?;
     let header = String::from_utf8(header)
-        .map_err(|_| NpyError::BadHeader("머리말이 UTF-8이 아니다".to_owned()))?;
+        .map_err(|_| bad_header("머리말이 UTF-8이 아니다", "the header is not UTF-8"))?;
 
     let descr = field(&header, "descr")?;
     let quote = descr
         .chars()
         .next()
         .filter(|c| *c == '\'' || *c == '"')
-        .ok_or_else(|| NpyError::BadHeader("descr 값이 문자열이 아니다".to_owned()))?;
+        .ok_or_else(|| {
+            bad_header(
+                "descr 값이 문자열이 아니다",
+                "the descr value is not a string",
+            )
+        })?;
     let descr = descr[1..]
         .split(quote)
         .next()
-        .ok_or_else(|| NpyError::BadHeader("descr 값이 닫히지 않았다".to_owned()))?;
+        .ok_or_else(|| bad_header("descr 값이 닫히지 않았다", "the descr value is not closed"))?;
     if field(&header, "fortran_order")?.starts_with("True") {
         return Err(NpyError::FortranOrder);
     }
@@ -182,14 +224,18 @@ pub fn read(mut input: impl Read) -> Result<NpyArray, NpyError> {
     let shape = shape
         .strip_prefix('(')
         .and_then(|s| s.split(')').next())
-        .ok_or_else(|| NpyError::BadHeader("shape 값이 튜플이 아니다".to_owned()))?;
+        .ok_or_else(|| bad_header("shape 값이 튜플이 아니다", "the shape value is not a tuple"))?;
     let dims = shape
         .split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| {
-            s.parse::<usize>()
-                .map_err(|_| NpyError::BadHeader(format!("shape의 {s}는 수가 아니다")))
+            s.parse::<usize>().map_err(|_| {
+                bad_header(
+                    format!("shape의 {s}는 수가 아니다"),
+                    format!("{s} in shape is not a number"),
+                )
+            })
         })
         .collect::<Result<Vec<_>, _>>()?;
     let (rows, cols) = match dims.as_slice() {

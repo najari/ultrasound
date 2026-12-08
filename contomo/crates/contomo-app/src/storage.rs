@@ -17,6 +17,7 @@ use contomo_io::WorkDir;
 use crossbeam_channel::{Receiver, Sender};
 
 use crate::engine::Event;
+use contomo_core::{Explain, Message};
 
 /// 남은 공간이 이보다 적으면 경고한다(설계 문서 10.3절).
 pub const DISK_WARN_BYTES: u64 = 500 * 1024 * 1024;
@@ -152,8 +153,10 @@ impl Storage {
         (self.wake)();
     }
 
-    fn fail(&self, reason: impl ToString) {
-        self.emit(Event::Failed(reason.to_string()));
+    fn fail(&self, reason: impl Explain) {
+        let reason = Message::of(&reason);
+        tracing::warn!("저장 실패: {}", crate::activity::scrub(&reason.ko));
+        self.emit(Event::Failed(reason));
     }
 
     pub(crate) fn run(&mut self, commands: &Receiver<StoreCommand>) {
@@ -225,10 +228,13 @@ impl Storage {
         let recovered = match contomo_io::recover_work(dir) {
             Ok(recovered) => recovered,
             Err(reason) => {
-                return self.fail(format!(
-                    "작업 폴더 {}를 복구하지 못했다: {reason}",
-                    dir.display()
-                ));
+                return self.fail(
+                    Message::new(
+                        format!("작업 폴더 {}를 복구하지 못했다", dir.display()),
+                        format!("Could not recover the work folder {}", dir.display()),
+                    )
+                    .then(&Message::of(&reason)),
+                );
             }
         };
         let scans = recovered.project.scans.len();
@@ -240,19 +246,19 @@ impl Storage {
                 .map_or_else(|| "work".to_owned(), |n| n.to_string_lossy().into_owned());
             let path = folder.join(format!("{name}.contomo"));
             let saved = std::fs::create_dir_all(&folder)
-                .map_err(|e| e.to_string())
+                .map_err(|e| Message::of(&e))
                 .and_then(|()| {
-                    contomo_io::save_project(&path, &recovered.project).map_err(|e| e.to_string())
+                    contomo_io::save_project(&path, &recovered.project).map_err(|e| Message::of(&e))
                 });
             if let Err(reason) = saved {
                 // 옮기지 못했으면 폴더를 그대로 둔다. 다음에 다시 해 본다.
-                return self.fail(format!("{}: {reason}", path.display()));
+                return self.fail(Message::prefixed(path.display(), &reason));
             }
             moved = Some(path);
         }
         drop(lock);
         if let Err(reason) = std::fs::remove_dir_all(dir) {
-            self.fail(format!("{}: {reason}", dir.display()));
+            self.fail(Message::prefixed(dir.display(), &Message::of(&reason)));
         }
         // 폴더를 지운 뒤에 알린다. 알림을 받았을 때는 옮기는 일이 다 끝나 있어야 한다.
         if let Some(path) = moved {
@@ -295,7 +301,7 @@ impl Storage {
         true
     }
 
-    fn open_session(&mut self, root: &Path) -> Result<&mut Session, String> {
+    fn open_session(&mut self, root: &Path) -> Result<&mut Session, Message> {
         if self.session.is_none() {
             let stamp = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -306,9 +312,10 @@ impl Storage {
                 name: self.name.clone(),
                 ..ProjectInfo::default()
             };
-            let work = WorkDir::create(&dir, &info).map_err(|e| e.to_string())?;
-            let lock = File::create(lock_path(&dir)).map_err(|e| e.to_string())?;
-            lock.try_lock().map_err(|e| e.to_string())?;
+            let work = WorkDir::create(&dir, &info).map_err(|e| Message::of(&e))?;
+            let lock = File::create(lock_path(&dir)).map_err(|e| Message::of(&e))?;
+            lock.try_lock()
+                .map_err(|e| Message::of(&std::io::Error::from(e)))?;
             self.session = Some(Session {
                 work,
                 lock,
@@ -316,9 +323,12 @@ impl Storage {
                 maps: 0,
             });
         }
-        self.session
-            .as_mut()
-            .ok_or_else(|| "작업 폴더를 만들지 못했다".to_owned())
+        self.session.as_mut().ok_or_else(|| {
+            Message::new(
+                "작업 폴더를 만들지 못했다",
+                "Could not create the work folder",
+            )
+        })
     }
 
     /// 격자의 칸이 가리키는 스캔을 바꾸고 맵을 작업 폴더에 다시 쓴다.
@@ -328,7 +338,7 @@ impl Storage {
         };
         let written = map
             .set_cell(col, row, scan)
-            .map_err(|e| e.to_string())
+            .map_err(|e| Message::of(&e))
             .and_then(|_| {
                 let index = *number.get_or_insert_with(|| {
                     session.maps += 1;
@@ -337,7 +347,7 @@ impl Storage {
                 session
                     .work
                     .write_map(index, map)
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| Message::of(&e))
             });
         if let Err(reason) = written {
             self.fail(reason);
@@ -353,26 +363,44 @@ impl Storage {
         exact: bool,
         placed: Option<(ScanPlacement, String)>,
     ) -> Option<usize> {
-        let stop = |this: &Self, reason: &str| {
+        let stop = |this: &Self, reason: Message| {
             this.fail(reason);
             None
         };
         let Some(root) = self.root.clone() else {
-            return stop(self, "작업 폴더가 정해지지 않아 저장할 수 없다");
+            return stop(
+                self,
+                Message::new(
+                    "작업 폴더가 정해지지 않아 저장할 수 없다",
+                    "Cannot save because no work folder is set",
+                ),
+            );
         };
         let Some(geometry) = self.geometry.clone() else {
-            return stop(self, "측정 장치가 정해지지 않아 저장할 수 없다");
+            return stop(
+                self,
+                Message::new(
+                    "측정 장치가 정해지지 않아 저장할 수 없다",
+                    "Cannot save because no measuring device is set",
+                ),
+            );
         };
         if let Err(reason) = std::fs::create_dir_all(&root) {
-            return stop(self, &format!("{}: {reason}", root.display()));
+            return stop(
+                self,
+                Message::prefixed(root.display(), &Message::of(&reason)),
+            );
         }
         if !self.disk_allows(&root) {
             return stop(
                 self,
-                "저장 공간이 100 MB 아래여서 저장하지 않았다. 공간을 비운 뒤 다시 저장한다",
+                Message::new(
+                    "저장 공간이 100 MB 아래여서 저장하지 않았다. 공간을 비운 뒤 다시 저장한다",
+                    "Not saved: less than 100 MB of storage is free. Free some space and save again",
+                ),
             );
         }
-        let written = (|| -> Result<usize, String> {
+        let written = (|| -> Result<usize, Message> {
             let session = self.open_session(&root)?;
             let calibration = match record {
                 None => None,
@@ -384,7 +412,7 @@ impl Storage {
                         let index = session
                             .work
                             .add_calibration(&record)
-                            .map_err(|e| e.to_string())?;
+                            .map_err(|e| Message::of(&e))?;
                         session.last = Some((record, index));
                         Some(index)
                     }
@@ -402,7 +430,7 @@ impl Storage {
                 note: String::new(),
                 calibration,
             };
-            session.work.append_scan(&scan).map_err(|e| e.to_string())
+            session.work.append_scan(&scan).map_err(|e| Message::of(&e))
         })();
         match written {
             Ok(index) => {
@@ -423,7 +451,10 @@ impl Storage {
     /// 저장한 스캔을 프로젝트 파일로 묶고 작업 폴더를 지운다.
     fn pack(&mut self, path: &Path, info: ProjectInfo) {
         let Some(session) = self.session.take() else {
-            return self.fail("저장한 스캔이 없다");
+            return self.fail(Message::new(
+                "저장한 스캔이 없다",
+                "There are no saved scans",
+            ));
         };
         let dir = session.work.root().to_owned();
         let packed = contomo_io::recover_work(&dir).and_then(|mut recovered| {
@@ -442,7 +473,7 @@ impl Storage {
             Ok(()) => {
                 drop(session);
                 if let Err(reason) = std::fs::remove_dir_all(&dir) {
-                    self.fail(format!("{}: {reason}", dir.display()));
+                    self.fail(Message::prefixed(dir.display(), &Message::of(&reason)));
                 }
                 // 묶은 스캔을 가리키던 칸은 새 작업 폴더에 없다. 격자를 비워 둔다.
                 if let Some((number, map)) = &mut self.map {

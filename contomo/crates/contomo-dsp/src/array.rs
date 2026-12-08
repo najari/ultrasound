@@ -5,8 +5,8 @@
 //! 하다(PRC-06).
 
 use contomo_core::{
-    AnalyticFrame, Calibration, FrameError, MetersPerSecond, ProbeGeometry, RawFrame, Seconds,
-    Volume, VolumeError, VolumeGrid,
+    AnalyticFrame, Calibration, Explain, FrameError, MetersPerSecond, ProbeGeometry, RawFrame,
+    Seconds, Volume, VolumeError, VolumeGrid,
 };
 use rayon::prelude::*;
 
@@ -42,6 +42,19 @@ pub enum ArrayError {
     Volume(#[from] VolumeError),
     #[error("프레임은 {frame}쌍인데 배열 기하는 {geometry}쌍이다")]
     PairCountMismatch { frame: u32, geometry: usize },
+}
+
+impl Explain for ArrayError {
+    fn english(&self) -> String {
+        match self {
+            Self::Preprocess(error) => error.english(),
+            Self::Frame(error) => error.english(),
+            Self::Volume(error) => error.english(),
+            Self::PairCountMismatch { frame, geometry } => {
+                format!("The frame has {frame} pairs, but the array geometry has {geometry}.")
+            }
+        }
+    }
 }
 
 fn check_pairs(n_pairs: u32, geometry: &ProbeGeometry) -> Result<(), ArrayError> {

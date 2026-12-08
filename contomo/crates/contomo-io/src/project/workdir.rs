@@ -16,8 +16,8 @@ use contomo_core::{CalibrationRecord, Project, ProjectInfo, Scan, ScanMap};
 
 use super::{
     CalibrationDto, FORMAT_NAME, FORMAT_VERSION, InfoDto, Manifest, MapDto, ProjectFileError,
-    calibration_from_dto, calibration_to_dto, from_json, invalid, io_error, map_from_dto,
-    map_to_dto, parse_manifest, scan_from_bytes, scan_to_dto, to_json,
+    calibration_from_dto, calibration_to_dto, from_json, invalid, invalid_by, io_error,
+    map_from_dto, map_to_dto, parse_manifest, scan_from_bytes, scan_to_dto, to_json,
 };
 use crate::npy;
 
@@ -89,7 +89,11 @@ impl WorkDir {
             .next()
             .is_some();
         if occupied {
-            return Err(invalid(MANIFEST, "작업 폴더가 비어 있지 않다"));
+            return Err(invalid(
+                MANIFEST,
+                "작업 폴더가 비어 있지 않다",
+                "the working folder is not empty",
+            ));
         }
         for sub in ["calibration", "scans"] {
             let dir = root.join(sub);
@@ -145,7 +149,11 @@ impl WorkDir {
     /// 끝나도 그 스캔이 복구된다.
     pub fn append_scan(&mut self, scan: &Scan) -> Result<usize, ProjectFileError> {
         if scan.calibration.is_some_and(|c| c >= self.calibrations) {
-            return Err(invalid(MANIFEST, "스캔이 없는 교정을 가리킨다"));
+            return Err(invalid(
+                MANIFEST,
+                "스캔이 없는 교정을 가리킨다",
+                "the scan refers to a calibration that does not exist",
+            ));
         }
         let number = self.scans + 1;
         let dir = scan_dir(&self.root, number);
@@ -187,7 +195,11 @@ impl WorkDir {
     pub fn write_map(&mut self, index: usize, map: &ScanMap) -> Result<(), ProjectFileError> {
         let entry = format!("maps/{:04}/map.json", index + 1);
         if map.cells().iter().flatten().any(|&scan| scan >= self.scans) {
-            return Err(invalid(&entry, "칸이 아직 쓰지 않은 스캔을 가리킨다"));
+            return Err(invalid(
+                &entry,
+                "칸이 아직 쓰지 않은 스캔을 가리킨다",
+                "a cell refers to a scan that has not been written yet",
+            ));
         }
         let path = map_path(&self.root, index + 1);
         if let Some(dir) = path.parent() {
@@ -283,7 +295,7 @@ pub fn recover_work(root: &Path) -> Result<Recovered, ProjectFileError> {
                     .filter(|&scan| scans[scan].placement.is_some())
             })
             .collect();
-        maps.push(map.with_cells(cells).map_err(|e| invalid(&entry, e))?);
+        maps.push(map.with_cells(cells).map_err(|e| invalid_by(&entry, &e))?);
     }
 
     let project = Project {
@@ -299,7 +311,7 @@ pub fn recover_work(root: &Path) -> Result<Recovered, ProjectFileError> {
         // 주석은 연 프로젝트에만 붙는다. 작업 폴더에는 없다.
         annotations: Vec::new(),
     };
-    project.validate().map_err(|e| invalid(MANIFEST, e))?;
+    project.validate().map_err(|e| invalid_by(MANIFEST, &e))?;
     Ok(Recovered {
         project,
         incomplete,

@@ -49,6 +49,62 @@ pub enum RenderError {
     Readback(String),
 }
 
+/// `Wait`와 `Readback`에 든 글은 wgpu가 만든 문장이어서 그대로 쓴다.
+impl contomo_core::Explain for RenderError {
+    fn english(&self) -> String {
+        match self {
+            Self::EmptyVolume => "The volume size cannot be 0.".to_string(),
+            Self::BadVoxel(size) => format!("The voxel size {size} m cannot be used."),
+            Self::BadOrigin => "The volume origin coordinates are not finite numbers.".to_string(),
+            Self::DataLength { expected, actual } => {
+                format!("There are {actual} voxels, but the grid has {expected}.")
+            }
+            Self::VolumeTooLarge { dims, max_side } => format!(
+                "The volume {dims:?} exceeds this device's 3D texture side limit of {max_side}. Reduce it with display_volume before uploading."
+            ),
+            Self::Wait(reason) => format!("Failed while waiting for the GPU task: {reason}"),
+            Self::Readback(reason) => format!("Could not read back the image: {reason}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use contomo_core::{Explain, has_hangul};
+
+    use super::RenderError;
+
+    /// 렌더링 크레이트의 모든 오류가 영어 문장을 낸다.
+    #[test]
+    fn nfr_11_every_render_error_has_an_english_sentence() {
+        let errors = [
+            RenderError::EmptyVolume,
+            RenderError::BadVoxel(0.0),
+            RenderError::BadOrigin,
+            RenderError::DataLength {
+                expected: 8,
+                actual: 7,
+            },
+            RenderError::VolumeTooLarge {
+                dims: [4096, 2, 2],
+                max_side: 2048,
+            },
+            RenderError::Wait("timeout".to_owned()),
+            RenderError::Readback("unmapped".to_owned()),
+        ];
+        for error in &errors {
+            let english = error.english();
+            assert!(!english.is_empty(), "{error}");
+            assert!(!has_hangul(&english), "{english}");
+            assert!(has_hangul(&error.to_string()), "{error}");
+        }
+        assert_eq!(
+            RenderError::BadOrigin.to_string(),
+            "볼륨의 원점 좌표가 유한한 수가 아니다"
+        );
+    }
+}
+
 /// 표시 방식
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DisplayMode {

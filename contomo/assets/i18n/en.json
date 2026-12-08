@@ -295,5 +295,16 @@
   "settings.layout": "View layout",
   "layout.standard": "Standard",
   "layout.large_3d": "Large 3D",
-  "layout.slices": "Slices only"
+  "layout.slices": "Slices only",
+  "settings.shortcuts": "Keyboard shortcuts",
+  "shortcut.space": "Space: start and stop measuring (Live and Waveform)",
+  "shortcut.save": "Ctrl+S: save the current frame (live measurement)",
+  "shortcut.views": "1, 2, 3, 4: choose the B, C, D or 3D view (Live and Analysis)",
+  "shortcut.arrows": "Arrows: move the cursor one voxel in the chosen slice, or turn the 3D view. On the Map screen they move between cells",
+  "settings.log": "Activity log",
+  "log.folder": "Log folder",
+  "log.none": "No log is kept because the log file could not be created",
+  "log.export": "Export log bundle",
+  "log.note": "The log holds no measurement data, no project details and no full file paths",
+  "layout.hint": "Drag the tab above a view to move it or to stack it with another view. Drag the border between views to resize. Choosing a layout restores its starting arrangement"
 }

@@ -145,7 +145,10 @@ impl Processing {
     /// 새 격자를 정한다. 앞의 격자와 합성 볼륨은 버린다. 이미 저장한 스캔은 남는다.
     pub(super) fn define_map(&mut self, spec: MapSpec) {
         if self.live.is_none() {
-            return self.fail("격자 스캔은 장치를 연결한 뒤에 한다");
+            return self.fail(Message::new(
+                "격자 스캔은 장치를 연결한 뒤에 한다",
+                "Grid scans need a connected device. Connect one first",
+            ));
         }
         let map = match ScanMap::new(
             "맵",
@@ -179,9 +182,12 @@ impl Processing {
     /// 지금 칸을 잰다. 장치에 한 프레임을 시키고, 프레임이 오면 [`Self::on_shot`]이 잇는다.
     pub(super) fn map_measure(&mut self) {
         match &self.map {
-            None => return self.fail("먼저 격자를 정한다"),
+            None => return self.fail(Message::new("먼저 격자를 정한다", "Define the grid first")),
             Some(session) if !session.editable => {
-                return self.fail("저장한 프로젝트의 맵은 다시 잴 수 없다");
+                return self.fail(Message::new(
+                    "저장한 프로젝트의 맵은 다시 잴 수 없다",
+                    "A map in a saved project cannot be measured again",
+                ));
             }
             Some(session) if session.awaiting_shot => return,
             Some(_) => {}
@@ -194,7 +200,7 @@ impl Processing {
         self.tell_device(DeviceCommand::Shot);
     }
 
-    pub(super) fn shot_failed(&mut self, reason: String) {
+    pub(super) fn shot_failed(&mut self, reason: Message) {
         if let Some(session) = &mut self.map {
             session.awaiting_shot = false;
         }
@@ -270,7 +276,10 @@ impl Processing {
             return;
         };
         if !session.editable {
-            return self.fail("저장한 프로젝트의 맵은 고칠 수 없다");
+            return self.fail(Message::new(
+                "저장한 프로젝트의 맵은 고칠 수 없다",
+                "A map in a saved project cannot be changed",
+            ));
         }
         if col >= session.map.cols() || row >= session.map.rows() {
             return;
@@ -387,7 +396,7 @@ impl Processing {
 
     /// 칸 하나를 재구성해 합성 볼륨에 넣는다.
     fn add_cell(&mut self, index: usize) -> Result<(), CellError> {
-        let other = |reason: String| CellError::Other(reason);
+        let other = CellError::Other;
         let Some(session) = &self.map else {
             return Ok(());
         };
@@ -400,29 +409,34 @@ impl Processing {
                     .live
                     .as_ref()
                     .map(|live| live.geometry.clone())
-                    .ok_or_else(|| other("장치가 없다".to_owned()))?;
+                    .ok_or_else(|| other(Message::new("장치가 없다", "There is no device")))?;
                 let placement = session
                     .map
                     .placement(col, row)
-                    .map_err(|e| other(e.to_string()))?;
+                    .map_err(|e| other(Message::of(&e)))?;
                 (Arc::clone(frame), geometry, record.calibration, placement)
             }
             Some(MapCell::Stored { scan }) => {
                 let project = self
                     .project
                     .as_ref()
-                    .ok_or_else(|| other("프로젝트가 없다".to_owned()))?;
-                let scan = project
-                    .scans
-                    .get(*scan)
-                    .ok_or_else(|| other("맵의 칸이 없는 스캔을 가리킨다".to_owned()))?;
+                    .ok_or_else(|| other(Message::new("프로젝트가 없다", "There is no project")))?;
+                let scan = project.scans.get(*scan).ok_or_else(|| {
+                    other(Message::new(
+                        "맵의 칸이 없는 스캔을 가리킨다",
+                        "A map cell points to a scan that does not exist",
+                    ))
+                })?;
                 let calibration = scan
                     .calibration
                     .and_then(|i| project.calibrations.get(i))
                     .map_or_else(Calibration::nominal, |r| r.calibration);
-                let placement = scan
-                    .placement
-                    .ok_or_else(|| other(format!("{}: 탐촉자를 댄 자리가 없다", scan.label)))?;
+                let placement = scan.placement.ok_or_else(|| {
+                    other(Message::prefixed(
+                        &scan.label,
+                        &Message::new("탐촉자를 댄 자리가 없다", "the probe position is missing"),
+                    ))
+                })?;
                 (
                     Arc::new(scan.frame.clone()),
                     scan.geometry.clone(),
@@ -438,10 +452,10 @@ impl Processing {
             return Ok(());
         };
         if session.volume.is_none() {
-            let grid =
-                MapVolume::grid_for(&session.map, cell.grid()).map_err(|e| other(e.to_string()))?;
+            let grid = MapVolume::grid_for(&session.map, cell.grid())
+                .map_err(|e| other(Message::of(&e)))?;
             session.volume =
-                Some(MapVolume::new(grid, session.compound).map_err(|e| other(e.to_string()))?);
+                Some(MapVolume::new(grid, session.compound).map_err(|e| other(Message::of(&e)))?);
         }
         let Some(volume) = &mut session.volume else {
             return Ok(());
@@ -451,7 +465,7 @@ impl Processing {
             Err(MapVolumeError::VoxelMismatch { .. } | MapVolumeError::DepthMismatch) => {
                 Err(CellError::Grid)
             }
-            Err(e) => Err(other(e.to_string())),
+            Err(e) => Err(other(Message::of(&e))),
         }
     }
 
@@ -461,12 +475,12 @@ impl Processing {
         raw: &RawFrame,
         geometry: &ProbeGeometry,
         calibration: &Calibration,
-    ) -> Result<Volume, String> {
+    ) -> Result<Volume, Message> {
         let params = FrameParams {
             band: self.params.band(),
             direct_mute: self.params.direct_mute(calibration),
         };
-        let frame = preprocess_frame(raw, geometry, &params).map_err(|e| e.to_string())?;
+        let frame = preprocess_frame(raw, geometry, &params).map_err(|e| Message::of(&e))?;
         let first_y = geometry.elements().first().map(|e| e.position.y);
         let planar = geometry
             .elements()
@@ -511,5 +525,5 @@ impl Processing {
 enum CellError {
     /// 칸의 격자가 합성 볼륨과 다르다. 처음부터 다시 합성하면 된다.
     Grid,
-    Other(String),
+    Other(Message),
 }

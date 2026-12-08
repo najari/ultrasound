@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use contomo_core::Message;
 use miniz_oxide::deflate::compress_to_vec_zlib;
 use pdf_writer::types::{CidFontType, FontFlags, SystemInfo, UnicodeCmap};
 use pdf_writer::{Content, Filter, Finish, Name, Pdf, Rect, Ref, Str, TextStr};
@@ -49,9 +50,10 @@ pub(crate) struct Face<'a> {
 impl<'a> Face<'a> {
     pub(crate) fn new(font: ReportFont<'a>) -> Result<Self, ReportError> {
         let face = FontRef::from_index(font.bytes, font.index).map_err(|error| {
-            ReportError::Font(format!(
-                "글꼴 파일이 아니거나 {}번 글꼴이 없다({error})",
-                font.index
+            let index = font.index;
+            ReportError::Font(Message::new(
+                format!("글꼴 파일이 아니거나 {index}번 글꼴이 없다({error})"),
+                format!("this is not a font file, or it has no font number {index} ({error})"),
             ))
         })?;
         let has = |tag: &[u8; 4]| face.table_data(Tag::new(tag)).is_some();
@@ -60,27 +62,31 @@ impl<'a> Face<'a> {
         } else if has(b"CFF ") {
             true
         } else if has(b"CFF2") {
-            return Err(ReportError::Font(
-                "가변 CFF2 글꼴은 다루지 못한다. TrueType이나 CFF 글꼴을 써야 한다".to_owned(),
-            ));
+            return Err(ReportError::Font(Message::new(
+                "가변 CFF2 글꼴은 다루지 못한다. TrueType이나 CFF 글꼴을 써야 한다",
+                "variable CFF2 fonts are not supported. Use a TrueType or CFF font",
+            )));
         } else {
-            return Err(ReportError::Font(
-                "글자의 윤곽선(glyf, CFF)이 없는 글꼴이다".to_owned(),
-            ));
+            return Err(ReportError::Font(Message::new(
+                "글자의 윤곽선(glyf, CFF)이 없는 글꼴이다",
+                "the font has no glyph outlines (glyf, CFF)",
+            )));
         };
         let charmap = face.charmap();
         if !charmap.has_map() {
-            return Err(ReportError::Font(
-                "유니코드 글자 표(cmap)가 없는 글꼴이다".to_owned(),
-            ));
+            return Err(ReportError::Font(Message::new(
+                "유니코드 글자 표(cmap)가 없는 글꼴이다",
+                "the font has no Unicode character map (cmap)",
+            )));
         }
         let units_per_em = face
             .metrics(Size::unscaled(), LocationRef::default())
             .units_per_em;
         if units_per_em == 0 {
-            return Err(ReportError::Font(
-                "글꼴의 단위(unitsPerEm)가 0이다".to_owned(),
-            ));
+            return Err(ReportError::Font(Message::new(
+                "글꼴의 단위(unitsPerEm)가 0이다",
+                "the font's unitsPerEm is 0",
+            )));
         }
 
         let mut this = Self {
@@ -406,14 +412,19 @@ pub(crate) fn write(
 
     // 글꼴. 쓴 글리프만 남긴다.
     let subset = subsetter::subset(face.data, face.index, &used.remapper)
-        .map_err(|error| ReportError::FontSubset(error.to_string()))?;
+        .map_err(|error| ReportError::FontSubset(Message::same(error.to_string())))?;
     let base_name = format!("{}+{}", used.tag(), face.postscript_name());
     let font_file = if face.cff {
         // CFF 글꼴은 OpenType 껍데기를 벗기고 CFF 표만 넣는다
         let table = FontRef::new(&subset)
             .ok()
             .and_then(|font| font.table_data(Tag::new(b"CFF ")))
-            .ok_or_else(|| ReportError::FontSubset("골라낸 글꼴에 CFF 표가 없다".to_owned()))?;
+            .ok_or_else(|| {
+                ReportError::FontSubset(Message::new(
+                    "골라낸 글꼴에 CFF 표가 없다",
+                    "the subset font has no CFF table",
+                ))
+            })?;
         compress(table.as_bytes())
     } else {
         compress(&subset)

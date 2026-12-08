@@ -19,6 +19,24 @@ pub enum MapError {
     NoSuchCell { col: u32, row: u32 },
 }
 
+impl crate::Explain for MapError {
+    fn english(&self) -> String {
+        match self {
+            Self::Empty => "The number of grid cells cannot be 0.".to_string(),
+            Self::TooLarge { cols, rows, max } => format!(
+                "The grid of {cols} × {rows} cells is too large. Each side can have at most {max} cells."
+            ),
+            Self::BadStep(step) => format!("The cell spacing {step} m cannot be used."),
+            Self::CellCount { expected, actual } => {
+                format!("There are {actual} cells, but the grid has {expected}.")
+            }
+            Self::NoSuchCell { col, row } => {
+                format!("The grid has no cell ({col}, {row}).")
+            }
+        }
+    }
+}
+
 /// 격자 한 변의 최대 칸 수
 pub const MAX_CELLS_PER_SIDE: u32 = 200;
 

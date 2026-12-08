@@ -127,8 +127,8 @@
 use std::path::{Path, PathBuf};
 
 use contomo_core::{
-    Element, Hertz, Meters, MetersPerSecond, PairSet, Position, ProbeGeometry, RawFrame, Scan,
-    Seconds, WaveMode,
+    Element, Explain, Hertz, Message, Meters, MetersPerSecond, PairSet, Position, ProbeGeometry,
+    RawFrame, Scan, Seconds, WaveMode,
 };
 
 /// 읽을 수 있는 형식 버전. 설명서 87쪽에 나오는 값이다.
@@ -245,9 +245,108 @@ pub enum MiraError {
     )]
     UnsupportedInstrument { path: PathBuf, waveforms: u32 },
     #[error("가정한 값을 쓸 수 없다: {reason}")]
-    BadAssumption { reason: String },
+    BadAssumption { reason: Message },
     #[error("{path}: {reason}")]
-    Invalid { path: PathBuf, reason: String },
+    Invalid { path: PathBuf, reason: Message },
+}
+
+/// `BadParamValue`의 `expected`(읽으려던 꼴)의 영어
+fn expected_english(expected: &str) -> &'static str {
+    match expected {
+        "수" => "a number",
+        "0 이상의 정수" => "a non-negative integer",
+        "true나 false" => "true or false",
+        "글" => "text",
+        _ => "the expected kind of value",
+    }
+}
+
+impl Explain for MiraError {
+    fn english(&self) -> String {
+        match self {
+            Self::Io { path, source } => format!("{}: {}", path.display(), source.english()),
+            Self::NotAFolder { path } => format!(
+                "{}: this is not a folder. Choose a folder in which MIRA 3D saved one measurement.",
+                path.display()
+            ),
+            Self::MissingFile { path } => format!(
+                "{}: the file is missing. Check that the measurement folder saved by MIRA 3D was copied whole, with no files left out.",
+                path.display()
+            ),
+            Self::NoRawData { path } => format!(
+                "{}: there is neither raw_data.bin nor a map position folder named like X_Y. This is not a MIRA 3D measurement folder, or the raw waveforms are missing.",
+                path.display()
+            ),
+            Self::NotText { path } => format!(
+                "{}: cannot be read as text. It is neither ASCII nor UTF-8.",
+                path.display()
+            ),
+            Self::MissingVersion { path, supported } => format!(
+                "{}: the format version is unknown because there is no version line. Readable versions: {supported}.",
+                path.display()
+            ),
+            Self::UnsupportedVersion {
+                path,
+                found,
+                supported,
+            } => format!(
+                "{}: format version \"{found}\" is not read. Readable versions: {supported}. The file was not opened because values may mean something else in another version.",
+                path.display()
+            ),
+            Self::BadParamLine { path, line, text } => format!(
+                "{}: line {line} \"{text}\" is not of the form \"name : value\".",
+                path.display()
+            ),
+            Self::BadParamValue {
+                path,
+                line,
+                name,
+                value,
+                expected,
+            } => format!(
+                "{}: the value \"{value}\" of {name} on line {line} cannot be read as {}.",
+                path.display(),
+                expected_english(expected)
+            ),
+            Self::UnexpectedUnit {
+                path,
+                line,
+                name,
+                found,
+                expected,
+            } => format!(
+                "{}: the unit of {name} on line {line} is \"{found}\", but the manual gives \"{expected}\". If the unit setting of the instrument app is not metric, switch it to metric and save again.",
+                path.display()
+            ),
+            Self::DuplicateParam { path, line, name } => format!(
+                "{}: {name} on line {line} already appeared earlier.",
+                path.display()
+            ),
+            Self::MissingFrequency { path } => format!(
+                "{}: the operating frequency [kHz] value is missing or not above 0, so the nominal frequency of the array cannot be set.",
+                path.display()
+            ),
+            Self::ConfigJson { path, source } => {
+                format!("{}: cannot be read as JSON ({source})", path.display())
+            }
+            Self::BadRawSize { path, bytes } => format!(
+                "{}: the size is {bytes} bytes. A raw waveform file must hold 28 (linear mode, 229,376 bytes) or 496 (matrix mode, 4,063,232 bytes) 16-bit waveforms of 4,096 samples. The file is truncated or in another format.",
+                path.display()
+            ),
+            Self::BadVelocitySize { path, bytes } => format!(
+                "{}: the size is {bytes} bytes. A velocity waveform file must hold 28 16-bit waveforms of 4,096 samples (229,376 bytes). The file is truncated or in another format.",
+                path.display()
+            ),
+            Self::UnsupportedInstrument { path, waveforms } => format!(
+                "{}: this file is from an A1040 MIRA 3D PRO configuration with {waveforms} waveforms. It is not read because the manual does not describe the layout of an array made of two joined units.",
+                path.display()
+            ),
+            Self::BadAssumption { reason } => {
+                format!("The assumed value cannot be used: {}", reason.en)
+            }
+            Self::Invalid { path, reason } => format!("{}: {}", path.display(), reason.en),
+        }
+    }
 }
 
 /// 배열 모드. `raw_data.bin`의 크기로 가린다(설명서 89쪽).
@@ -438,17 +537,28 @@ pub struct MiraAssumptions {
 impl MiraAssumptions {
     fn validate(&self) -> Result<(), MiraError> {
         let positive = |value: f64| value.is_finite() && value > 0.0;
-        let bad = |what: &str, value: f64| MiraError::BadAssumption {
-            reason: format!("{what} 값이 {value}이다. 0보다 큰 유한한 값이어야 한다"),
+        let bad = |ko: &str, en: &str, value: f64| MiraError::BadAssumption {
+            reason: Message::new(
+                format!("{ko} 값이 {value}이다. 0보다 큰 유한한 값이어야 한다"),
+                format!("the {en} is {value}. It must be a finite value greater than 0"),
+            ),
         };
         if !positive(self.sample_rate.value()) {
-            return Err(bad("표본화 주파수[Hz]", self.sample_rate.value()));
+            return Err(bad(
+                "표본화 주파수[Hz]",
+                "sampling rate [Hz]",
+                self.sample_rate.value(),
+            ));
         }
         if !positive(self.column_pitch.value()) {
-            return Err(bad("열 간격[m]", self.column_pitch.value()));
+            return Err(bad(
+                "열 간격[m]",
+                "column pitch [m]",
+                self.column_pitch.value(),
+            ));
         }
         if !positive(self.row_pitch.value()) {
-            return Err(bad("행 간격[m]", self.row_pitch.value()));
+            return Err(bad("행 간격[m]", "row pitch [m]", self.row_pitch.value()));
         }
         Ok(())
     }
@@ -491,7 +601,7 @@ impl MiraAssumptions {
             }
         };
         geometry.map_err(|e| MiraError::BadAssumption {
-            reason: e.to_string(),
+            reason: Message::of(&e),
         })
     }
 }
@@ -550,7 +660,7 @@ impl MiraFolder {
             )
             .map_err(|e| MiraError::Invalid {
                 path,
-                reason: e.to_string(),
+                reason: Message::of(&e),
             })
         };
 
@@ -1036,7 +1146,10 @@ fn read_records(folder: &Path) -> Result<Vec<MiraRawRecord>, MiraError> {
         }),
         (true, false) => Err(MiraError::Invalid {
             path: folder.to_owned(),
-            reason: "raw_data.bin과 X_Y 꼴 이름의 맵 위치 폴더가 함께 있다. 설명서의 B-Scan 폴더도 MAP 폴더도 아니어서 읽지 않는다".to_owned(),
+            reason: Message::new(
+                "raw_data.bin과 X_Y 꼴 이름의 맵 위치 폴더가 함께 있다. 설명서의 B-Scan 폴더도 MAP 폴더도 아니어서 읽지 않는다",
+                "raw_data.bin and map position folders named like X_Y are both present. It is neither a B-Scan folder nor a MAP folder as described in the manual, so it is not read",
+            ),
         }),
     }
 }

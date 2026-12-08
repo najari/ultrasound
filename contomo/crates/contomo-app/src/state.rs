@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use contomo_core::{
-    Calibration, CalibrationRecord, Hertz, Meters, MetersPerSecond, Position, Seconds,
+    Calibration, CalibrationRecord, Hertz, Message, Meters, MetersPerSecond, Position, Seconds,
 };
 use contomo_device::{AcquisitionLimits, AcquisitionParams, LinkStats, SimProbe};
 use contomo_dsp::{Echo, Reading, ScanReading, min_measurable_thickness, peak_between};
@@ -127,6 +127,17 @@ pub enum ViewLayout {
     SlicesOnly,
 }
 
+/// 뷰 하나. 키보드가 움직이는 뷰(설계 문서 7.3절의 1–4 키)이고, 뷰 배치의 칸이다. 뷰를 누르면
+/// 그 뷰가 키보드를 받는다.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ViewFocus {
+    #[default]
+    B,
+    C,
+    D,
+    View3d,
+}
+
 /// 화면이 내는 요청
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
@@ -142,6 +153,8 @@ pub enum Action {
     PickReport,
     /// 내보낼 자리를 고르는 대화상자를 띄우고 내보낸다(DAT-06)
     Export(ExportKind),
+    /// 동작 기록 묶음을 저장할 자리를 묻고 쓴다
+    ExportLog,
 }
 
 /// 내보낼 것
@@ -254,8 +267,8 @@ pub enum Status {
     /// 번역 키로 나타낼 수 있는 상태
     Info(Key),
     Saved(PathBuf),
-    /// 처리 스레드가 알린 오류. 글은 오류를 낸 쪽이 만든 것이다.
-    Error(String),
+    /// 처리 스레드가 알린 오류. 한국어와 영어 문장을 오류를 낸 쪽이 만든다.
+    Error(Message),
 }
 
 /// 데이터가 오는 곳
@@ -562,6 +575,12 @@ pub struct AppState {
     /// 프로젝트의 주석(UI-09)
     pub annotations: Vec<contomo_core::Annotation>,
     pub analysis: AnalysisPanel,
+    /// 화살표 키가 움직이는 뷰
+    pub focus: ViewFocus,
+    /// 실시간과 분석 화면의 뷰 배치(UI-11). 설정과 함께 저장한다.
+    pub views: crate::ui::tiles::ViewTree,
+    /// 동작 기록 폴더. 기록하지 못하면 없다.
+    pub log_dir: Option<PathBuf>,
     /// 보고서에 담은 그림. 프로젝트 파일에는 저장하지 않는다.
     pub figures: Vec<Figure>,
     /// 소자별 신호 수준(DEV-07)
@@ -576,7 +595,7 @@ pub struct AppState {
     pub info_input: contomo_core::ProjectInfo,
     pub backend: Option<Backend>,
     /// 자동 교정이 값을 내지 못한 이유. 앞의 교정값을 그대로 쓰고 있다.
-    pub calibration_warning: Option<String>,
+    pub calibration_warning: Option<Message>,
     /// 지금 쓰는 교정의 기록(방법, 자리, 시각)
     pub calibration_record: Option<CalibrationRecord>,
     /// 설정 화면에서 편집 중인 장치 주소
@@ -641,6 +660,9 @@ impl AppState {
             view3d: View3d::default(),
             annotations: Vec::new(),
             analysis: AnalysisPanel::default(),
+            focus: ViewFocus::default(),
+            views: crate::ui::tiles::preset(settings.layout),
+            log_dir: None,
             figures: Vec::new(),
             elements: None,
             gather: GatherPanel::default(),
@@ -1283,6 +1305,54 @@ impl AppState {
             self.live.cursor = clamped;
             self.refresh_slices();
         }
+    }
+
+    /// 고른 단면에서 커서를 화면 방향으로 옮긴다(설계 문서 7.3절의 화살표 키). `right`는
+    /// 오른쪽이 +, `up`은 위가 +인 복셀 수다. 깊이 단면은 위가 측정면 쪽이다. 실시간과 분석
+    /// 화면에서만 움직이고, 옮겼으면 `true`다.
+    pub fn step_cursor(&mut self, right: i32, up: i32) -> bool {
+        // 단면의 가로·세로가 X, Y, 깊이 가운데 무엇인가
+        let delta = match self.focus {
+            ViewFocus::B => [right, 0, -up],
+            ViewFocus::C => [right, up, 0],
+            ViewFocus::D => [0, right, -up],
+            ViewFocus::View3d => return false,
+        };
+        let moved = |cursor: [u32; 3], grid: &contomo_core::VolumeGrid| {
+            let size = [grid.nx(), grid.ny(), grid.nz()];
+            std::array::from_fn(|axis| {
+                let at = i64::from(cursor[axis]) + i64::from(delta[axis]);
+                at.clamp(0, i64::from(size[axis]) - 1) as u32
+            })
+        };
+        match self.tab {
+            Tab::Live => {
+                let Some(view) = &self.live.volume else {
+                    return false;
+                };
+                let (before, next) = (
+                    self.live.cursor,
+                    moved(self.live.cursor, view.volume.grid()),
+                );
+                self.set_cursor(next);
+                self.live.cursor != before
+            }
+            Tab::Analysis => {
+                let Some(shown) = self.analysis_shown() else {
+                    return false;
+                };
+                let next = moved(self.analysis.cursor, shown.volume().grid());
+                let changed = next != self.analysis.cursor;
+                self.analysis.cursor = next;
+                changed
+            }
+            _ => false,
+        }
+    }
+
+    /// 실시간 측정에서 지금 보는 프레임을 저장할 수 있는가
+    pub fn can_save_frame(&self) -> bool {
+        self.is_live() && (self.live.volume.is_some() || self.trace.is_some())
     }
 
     /// 단면 그림을 다시 만든다. 볼륨, 커서, 표시 조건이 바뀌면 부른다.

@@ -236,7 +236,11 @@ fn ui_03_language_and_density_apply_without_restart() {
     let short = harness.get_by_label("Settings").rect().height();
     assert!((24.0..44.0).contains(&short), "{short}");
 
+    harness.get_by_label("inch").scroll_to_me();
+    harness.run();
     harness.get_by_label("inch").click();
+    harness.run();
+    harness.get_by_label("한국어").scroll_to_me();
     harness.run();
     harness.get_by_label("한국어").click();
     harness.run();
@@ -519,7 +523,9 @@ fn ui_06_values_stay_inside_the_range_the_device_accepts() {
 #[test]
 fn cal_03_and_prc_06_warnings_show_in_the_status_bar() {
     let mut state = live_state();
-    state.apply(Event::CalibrationWarning(Some("잔차 4.0 µs".to_owned())));
+    state.apply(Event::CalibrationWarning(Some(
+        contomo_core::Message::same("잔차 4.0 µs"),
+    )));
     state.apply(Event::Backend(Backend::Cpu));
     let mut harness = harness(state);
     harness.run();
@@ -780,7 +786,7 @@ fn dev_06_link_trouble_and_low_storage_show_in_the_status_bar() {
         assert!(node.rect().right() <= WIDTH, "{text}: {:?}", node.rect());
     };
     shown(
-        Event::Link(LinkState::Lost("끊김".to_owned())),
+        Event::Link(LinkState::Lost(contomo_core::Message::same("끊김"))),
         "연결이 끊겨 다시 연결하는 중이다",
     );
     shown(
@@ -788,7 +794,7 @@ fn dev_06_link_trouble_and_low_storage_show_in_the_status_bar() {
         "다시 연결했다. 시도 횟수 2",
     );
     shown(
-        Event::Link(LinkState::GaveUp("끊김".to_owned())),
+        Event::Link(LinkState::GaveUp(contomo_core::Message::same("끊김"))),
         "세 번 다시 연결했으나 실패했다. 장치와 케이블을 확인한 뒤 측정을 다시 시작한다",
     );
     shown(
@@ -1720,7 +1726,7 @@ fn rpt_02_the_report_carries_project_calibrations_annotations_figures_and_thickn
     let dir = std::env::temp_dir().join(format!("contomo-report-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("교각 3.pdf");
-    let (written, warning) = contomo_app::export::write_report(&report, &path, Lang::Ko).unwrap();
+    let (written, warning) = contomo_app::export::write_report(&report, &path).unwrap();
     assert_eq!(written, path);
     assert_eq!(warning, None);
     let doc = lopdf::Document::load(&path).unwrap();
@@ -1864,6 +1870,7 @@ fn ui_11_the_chosen_layout_moves_the_views_and_survives_a_restart() {
 
     // 단면만: 3D 뷰가 없고 3D를 그리지 않는다
     harness.state_mut().settings.layout = ViewLayout::SlicesOnly;
+    harness.state_mut().views = contomo_app::ui::tiles::preset(ViewLayout::SlicesOnly);
     harness.run();
     harness.run();
     assert!(harness.query_by_label("3D 뷰").is_none());
@@ -1881,4 +1888,199 @@ fn ui_11_the_chosen_layout_moves_the_views_and_survives_a_restart() {
     let older: Settings = eframe::get_value(&storage, "settings").unwrap();
     assert_eq!(older.layout, ViewLayout::Standard);
     assert_eq!(older.lang, reopened.lang);
+}
+
+#[test]
+fn design_7_3_shortcuts_start_save_choose_a_view_and_move_the_cursor() {
+    use contomo_app::state::ViewFocus;
+    let mut harness = harness(live_state());
+    harness.run();
+    // 단추를 눌러 단추에 초점이 있어도 Space는 한 번만 듣는다
+    harness.get_by_label("측정 시작").click();
+    harness.run();
+    harness.state_mut().outbox.clear();
+    harness.key_press(egui::Key::Space);
+    harness.run();
+    assert_eq!(harness.state().outbox, [Action::Engine(Command::Play)]);
+    harness.state_mut().apply(Event::Playback {
+        playing: true,
+        position: 0,
+        finished: false,
+    });
+    harness.state_mut().outbox.clear();
+    harness.key_press(egui::Key::Space);
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::S);
+    harness.run();
+    assert_eq!(
+        harness.state().outbox,
+        [
+            Action::Engine(Command::Pause),
+            Action::Engine(Command::SaveFrame)
+        ]
+    );
+
+    // 3: D(Y–깊이) 단면. 오른쪽은 +Y, 위는 얕은 쪽이다.
+    let start = harness.state().live.cursor;
+    harness.key_press(egui::Key::Num3);
+    harness.run();
+    assert_eq!(harness.state().focus, ViewFocus::D);
+    harness.key_press(egui::Key::ArrowRight);
+    harness.run();
+    harness.key_press(egui::Key::ArrowUp);
+    harness.run();
+    let moved = harness.state().live.cursor;
+    assert_eq!(moved, [start[0], start[1] + 1, start[2] - 1]);
+    // 1: B(X–깊이) 단면
+    harness.key_press(egui::Key::Num1);
+    harness.run();
+    harness.key_press(egui::Key::ArrowLeft);
+    harness.run();
+    assert_eq!(
+        harness.state().live.cursor,
+        [moved[0] - 1, moved[1], moved[2]]
+    );
+    // 4: 3D 뷰는 화살표로 돈다
+    let yaw = harness.state().view3d.camera.yaw_rad;
+    harness.key_press(egui::Key::Num4);
+    harness.run();
+    harness.key_press(egui::Key::ArrowRight);
+    harness.run();
+    assert_eq!(harness.state().focus, ViewFocus::View3d);
+    assert!(harness.state().view3d.camera.yaw_rad != yaw);
+    // 단면을 누르면 그 단면이 키를 받는다. 왼쪽의 축 눈금 칸을 피해 플롯 안을 누른다.
+    let title = harness.get_by_label("C-스캔 · X–Y").rect();
+    let point = egui::pos2(title.center().x + 100.0, title.bottom() + 100.0);
+    harness.hover_at(point);
+    harness.step();
+    harness.drag_at(point);
+    harness.step();
+    harness.drop_at(point);
+    harness.run();
+    assert_eq!(harness.state().focus, ViewFocus::C);
+
+    // 분석 화면에서도 화살표로 커서가 움직인다. 파형 화면에서는 숫자 키가 뷰를 고르지 않는다.
+    harness.state_mut().tab = Tab::Analysis;
+    harness.run();
+    harness.run();
+    let before = harness.state().analysis.cursor;
+    harness.key_press(egui::Key::ArrowUp);
+    harness.run();
+    assert_eq!(
+        harness.state().analysis.cursor,
+        [before[0], before[1] + 1, before[2]]
+    );
+    harness.state_mut().tab = Tab::Waveform;
+    harness.run();
+    harness.key_press(egui::Key::Num2);
+    harness.run();
+    assert_eq!(harness.state().focus, ViewFocus::C);
+}
+#[test]
+fn nfr_11_errors_follow_the_chosen_language() {
+    let mut state = empty_state();
+    state.settings.lang = Lang::En;
+    state.apply(Event::Failed(contomo_core::Message::new(
+        "저장할 프로젝트가 없다",
+        "There is no project to save",
+    )));
+    let mut harness = harness(state);
+    harness.run();
+    assert!(
+        harness
+            .query_by_label_contains("There is no project to save")
+            .is_some()
+    );
+    assert!(
+        harness
+            .query_by_label_contains("저장할 프로젝트가 없다")
+            .is_none()
+    );
+    harness.state_mut().settings.lang = Lang::Ko;
+    harness.run();
+    assert!(
+        harness
+            .query_by_label_contains("저장할 프로젝트가 없다")
+            .is_some()
+    );
+
+    // 엔진이 내는 오류도 두 언어다: 열 수 없는 파일
+    let engine = contomo_app::engine::spawn(|| {}).unwrap();
+    engine
+        .commands
+        .send(Command::Open(PathBuf::from("note.txt")))
+        .unwrap();
+    let failed = std::iter::from_fn(|| {
+        engine
+            .events
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .ok()
+    })
+    .find_map(|event| match event {
+        Event::Failed(reason) => Some(reason),
+        _ => None,
+    })
+    .unwrap();
+    assert!(!contomo_core::has_hangul(&failed.en), "{failed:?}");
+    assert!(contomo_core::has_hangul(&failed.ko), "{failed:?}");
+}
+
+#[test]
+fn ui_11_a_view_is_dragged_into_another_and_the_arrangement_is_kept() {
+    use contomo_app::state::{ViewFocus, ViewLayout};
+    use contomo_app::ui::tiles;
+    let mut harness = harness(live_state());
+    harness.run();
+    // 3D 뷰의 탭을 B 단면의 탭 줄로 끌어 놓으면 B와 3D가 탭으로 묶인다
+    // 탭은 뷰의 제목보다 위에 있다
+    let tab = |harness: &Harness<'static, contomo_app::state::AppState>, label: &str| {
+        harness
+            .query_all_by_label(label)
+            .map(|node| node.rect())
+            .min_by(|a, b| a.top().total_cmp(&b.top()))
+            .unwrap()
+    };
+    let from = tab(&harness, "3D").center();
+    let to = tab(&harness, "B").right_center() + egui::vec2(40.0, 0.0);
+    harness.hover_at(from);
+    harness.step();
+    harness.drag_at(from);
+    harness.step();
+    for step in 1..=10 {
+        let t = step as f32 / 10.0;
+        harness.hover_at(from + (to - from) * t);
+        harness.step();
+    }
+    harness.drop_at(to);
+    harness.run();
+    harness.run();
+    let pane_parent = |state: &contomo_app::state::AppState, focus| {
+        let id = state.views.tiles.find_pane(&focus).unwrap();
+        state.views.tiles.parent_of(id).unwrap()
+    };
+    let state = harness.state();
+    assert_eq!(
+        pane_parent(state, ViewFocus::View3d),
+        pane_parent(state, ViewFocus::B),
+        "3D 뷰가 B와 같은 탭 묶음에 들어가지 않았다"
+    );
+    assert!(tiles::is_complete(&state.views, ViewLayout::Standard));
+
+    // 저장했다가 다시 읽어도 같은 배치다
+    let mut storage = MemoryStorage::default();
+    eframe::set_value(&mut storage, "views", &state.views);
+    let reopened: tiles::ViewTree = eframe::get_value(&storage, "views").unwrap();
+    assert!(tiles::is_complete(&reopened, ViewLayout::Standard));
+    assert_eq!(
+        reopened
+            .tiles
+            .find_pane(&ViewFocus::View3d)
+            .and_then(|id| reopened.tiles.parent_of(id)),
+        state
+            .views
+            .tiles
+            .find_pane(&ViewFocus::View3d)
+            .and_then(|id| state.views.tiles.parent_of(id))
+    );
+    // 단면만 배치에는 3D 뷰가 없으므로 이 배치는 쓰지 않는다
+    assert!(!tiles::is_complete(&reopened, ViewLayout::SlicesOnly));
 }

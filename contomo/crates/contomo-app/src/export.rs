@@ -5,7 +5,7 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use contomo_core::{Volume, VolumeGrid};
+use contomo_core::{Message, Volume, VolumeGrid};
 use contomo_dsp::{Reading, ThicknessMap, Unreadable};
 
 use crate::slices::SliceImage;
@@ -17,26 +17,26 @@ use crate::state::Figure;
 pub fn write_report(
     report: &contomo_io::report::Report,
     path: &Path,
-    lang: crate::i18n::Lang,
-) -> Result<(PathBuf, Option<String>), String> {
-    use crate::i18n::{Key, tr};
+) -> Result<(PathBuf, Option<Message>), Message> {
+    use crate::i18n::{Key, Lang, tr};
+    let both = |key| Message::new(tr(Lang::Ko, key), tr(Lang::En, key));
     let (_, bytes) = crate::fonts::load();
     let Some(bytes) = bytes else {
-        return Err(tr(lang, Key::ReportFontMissing).to_owned());
+        return Err(both(Key::ReportFontMissing));
     };
     let font = contomo_io::report::ReportFont {
         bytes: &bytes,
         index: 0,
     };
-    let rendered = contomo_io::report::render_report(report, font).map_err(|e| e.to_string())?;
-    rendered.save(path).map_err(|e| e.to_string())?;
+    let rendered = contomo_io::report::render_report(report, font).map_err(|e| Message::of(&e))?;
+    rendered.save(path).map_err(|e| Message::of(&e))?;
     if rendered.missing_chars.is_empty() {
         return Ok((path.to_owned(), None));
     }
     let chars: String = rendered.missing_chars.iter().collect();
     Ok((
         path.to_owned(),
-        Some(format!("{} ({chars})", tr(lang, Key::ReportMissingChars))),
+        Some(both(Key::ReportMissingChars).then(&Message::same(chars))),
     ))
 }
 
@@ -82,33 +82,39 @@ pub fn thickness_csv(grid: &VolumeGrid, map: &ThicknessMap, coverage: Option<&[u
 }
 
 /// 볼륨을 npy 파일로 쓴다. 모양은 `(nz, ny, nx)`, 자료형은 `<f4`다.
-pub fn write_volume_npy(path: &Path, volume: &Volume) -> Result<(), String> {
+pub fn write_volume_npy(path: &Path, volume: &Volume) -> Result<(), Message> {
     let grid = volume.grid();
-    let file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let file = std::fs::File::create(path)
+        .map_err(|e| Message::prefixed(path.display(), &Message::of(&e)))?;
     let mut out = std::io::BufWriter::new(file);
     contomo_io::npy::write_f32_3d(
         &mut out,
         [grid.nz() as usize, grid.ny() as usize, grid.nx() as usize],
         volume.data(),
     )
-    .map_err(|e| format!("{}: {e}", path.display()))?;
-    std::io::Write::flush(&mut out).map_err(|e| format!("{}: {e}", path.display()))
+    .map_err(|e| Message::prefixed(path.display(), &Message::of(&e)))?;
+    std::io::Write::flush(&mut out).map_err(|e| Message::prefixed(path.display(), &Message::of(&e)))
 }
 
 /// 그림 하나를 PNG로 쓴다.
-pub fn write_png(path: &Path, image: &SliceImage) -> Result<(), String> {
+pub fn write_png(path: &Path, image: &SliceImage) -> Result<(), Message> {
     image::RgbaImage::from_raw(image.width as u32, image.height as u32, image.rgba.clone())
-        .ok_or_else(|| "그림의 크기와 화소 수가 맞지 않는다".to_owned())
+        .ok_or_else(|| {
+            Message::new(
+                "그림의 크기와 화소 수가 맞지 않는다",
+                "the image size does not match its pixel count",
+            )
+        })
         .and_then(|png| {
             png.save(path)
-                .map_err(|e| format!("{}: {e}", path.display()))
+                .map_err(|e| Message::prefixed(path.display(), &Message::same(e.to_string())))
         })
 }
 
 /// 보고서에 담은 그림들을 폴더에 `figure-01.png`, `figure-02.png`, …로 쓴다. 쓴 파일들을
 /// 돌려준다.
-pub fn write_figures(dir: &Path, figures: &[Figure]) -> Result<Vec<PathBuf>, String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+pub fn write_figures(dir: &Path, figures: &[Figure]) -> Result<Vec<PathBuf>, Message> {
+    std::fs::create_dir_all(dir).map_err(|e| Message::prefixed(dir.display(), &Message::of(&e)))?;
     figures
         .iter()
         .enumerate()

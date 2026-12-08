@@ -23,6 +23,24 @@ pub enum CalibrationError {
     EchoBeforeZeroTime,
 }
 
+impl crate::Explain for CalibrationError {
+    fn english(&self) -> String {
+        match self {
+            Self::VelocityOutOfRange(v) => {
+                format!("The velocity {v} m/s is outside the range 1,000–4,000 m/s.")
+            }
+            Self::ZeroTimeOutOfRange(t) => {
+                format!("The zero time {t} µs is outside the range ±1,000 µs.")
+            }
+            Self::BadReferenceThickness => {
+                "The reference thickness must be greater than 0.".to_string()
+            }
+            Self::DegenerateReferences => "The velocity cannot be found because the two references have the same path length or echo time.".to_string(),
+            Self::EchoBeforeZeroTime => "The velocity cannot be found because the echo does not come after the zero time.".to_string(),
+        }
+    }
+}
+
 /// 두께를 아는 한 곳에서 잰 값
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ThicknessReference {

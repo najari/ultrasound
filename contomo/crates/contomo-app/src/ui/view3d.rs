@@ -104,6 +104,11 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut AppState, lang: Lang, size: eg
             (rect.height() * scale).round().max(1.0) as u32,
         ];
         let aspect = rect.width() / rect.height().max(1.0);
+        // 누르거나 끌면 화살표 키가 3D 뷰를 돌린다
+        if response.clicked() || response.drag_started() {
+            state.focus = crate::state::ViewFocus::View3d;
+            super::keys::release_focus(ui.ctx());
+        }
         let view = &mut state.view3d;
 
         // 볼륨의 상자가 달라졌으면(다른 장치, 맵이 커짐) 카메라를 다시 맞춘다

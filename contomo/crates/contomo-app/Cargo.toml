@@ -19,11 +19,15 @@ contomo-render.workspace = true
 crossbeam-channel.workspace = true
 eframe.workspace = true
 egui_plot.workspace = true
+egui_tiles.workspace = true
 fs4.workspace = true
 image.workspace = true
 rfd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zip.workspace = true
 
 # 0단계 확인용 예제(spike_bench, spike_window)와 화면 시험이 쓴다
 [dev-dependencies]

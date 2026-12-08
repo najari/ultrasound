@@ -66,6 +66,18 @@ pub enum GeometryError {
     NoPairs,
 }
 
+impl crate::Explain for GeometryError {
+    fn english(&self) -> String {
+        match self {
+            Self::TooFewElements => "There are fewer than two elements.".to_string(),
+            Self::PairOutOfRange { tx, rx, elements } => {
+                format!("The pair ({tx}, {rx}) is outside the {elements} elements.")
+            }
+            Self::NoPairs => "There are no pairs.".to_string(),
+        }
+    }
+}
+
 /// 탐촉자 배열 기하
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProbeGeometry {

@@ -13,7 +13,9 @@
 //!
 //! 결과 볼륨은 CPU 배열로 읽어 온다. 두께 계산과 화면이 그것을 쓴다.
 
-use contomo_core::{AnalyticFrame, Calibration, ProbeGeometry, Volume, VolumeGrid};
+use contomo_core::{
+    AnalyticFrame, Calibration, Explain, Message, ProbeGeometry, Volume, VolumeGrid,
+};
 use wgpu::util::DeviceExt as _;
 
 /// 컴퓨트 셰이더의 워크그룹 크기. 셰이더의 `@workgroup_size`와 같아야 한다.
@@ -31,8 +33,30 @@ pub enum GpuError {
     PairCountMismatch { frame: u32, geometry: usize },
     #[error("이 GPU는 한 변이 {limit}복셀을 넘는 볼륨을 다루지 못한다")]
     GridTooLarge { limit: u32 },
+    /// 실패한 까닭. wgpu가 만든 문장은 두 언어에 같은 글을 쓴다.
     #[error("GPU 작업이 실패했다: {0}")]
-    Failed(String),
+    Failed(Message),
+}
+
+impl Explain for GpuError {
+    fn english(&self) -> String {
+        match self {
+            Self::NoAdapter(reason) => format!("No usable GPU was found: {reason}"),
+            Self::NoDevice(reason) => format!("Could not create the GPU device: {reason}"),
+            Self::PairCountMismatch { frame, geometry } => {
+                format!("The frame has {frame} pairs, but the array geometry has {geometry}.")
+            }
+            Self::GridTooLarge { limit } => {
+                format!("This GPU cannot handle a volume with a side longer than {limit} voxels.")
+            }
+            Self::Failed(reason) => format!("The GPU task failed: {}", reason.english()),
+        }
+    }
+}
+
+/// wgpu 등 바깥 크레이트가 만든 오류. 그 문장을 두 언어에 그대로 쓴다.
+fn failed(error: impl std::fmt::Display) -> GpuError {
+    GpuError::Failed(Message::same(error.to_string()))
 }
 
 #[repr(C)]
@@ -184,7 +208,7 @@ impl GpuReconstructor {
                 timeout: None,
             })
             .map(|_| ())
-            .map_err(|e| GpuError::Failed(e.to_string()))
+            .map_err(failed)
     }
 
     fn make_buffers(&self, shape: Shape, geometry: &ProbeGeometry) -> Buffers {
@@ -350,7 +374,10 @@ impl GpuReconstructor {
                 .write_buffer(&buffers.pairs, 0, bytemuck::cast_slice(&pairs));
         }
         let Some(buffers) = &self.buffers else {
-            return Err(GpuError::Failed("자원을 만들지 못했다".to_owned()));
+            return Err(GpuError::Failed(Message::new(
+                "자원을 만들지 못했다",
+                "could not create the resources",
+            )));
         };
 
         self.queue.write_texture(
@@ -455,9 +482,7 @@ impl GpuReconstructor {
                 let _ = tx.send(result);
             });
         self.wait(submission)?;
-        rx.recv()
-            .map_err(|e| GpuError::Failed(e.to_string()))?
-            .map_err(|e| GpuError::Failed(e.to_string()))?;
+        rx.recv().map_err(failed)?.map_err(failed)?;
 
         let row_bytes = nx as usize * 4;
         let mut data = Vec::with_capacity(grid.voxel_count());
@@ -466,7 +491,7 @@ impl GpuReconstructor {
                 .readback
                 .slice(..)
                 .get_mapped_range()
-                .map_err(|e| GpuError::Failed(e.to_string()))?;
+                .map_err(failed)?;
             for row in mapped.chunks_exact(buffers.padded_row as usize) {
                 let (texels, _) = row[..row_bytes].as_chunks::<4>();
                 data.extend(texels.iter().map(|t| f32::from_le_bytes(*t)));
@@ -475,8 +500,8 @@ impl GpuReconstructor {
         buffers.readback.unmap();
 
         if let Some(error) = pollster::block_on(scope.pop()) {
-            return Err(GpuError::Failed(error.to_string()));
+            return Err(failed(error));
         }
-        Volume::new(*grid, data).map_err(|e| GpuError::Failed(e.to_string()))
+        Volume::new(*grid, data).map_err(|e| GpuError::Failed(Message::of(&e)))
     }
 }

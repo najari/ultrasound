@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 
 use contomo_core::{
     Annotation, AnnotationKind, AnnotationShape, AnnotationTarget, Calibration, CalibrationMethod,
-    CalibrationRecord, Element, Hertz, Meters, MetersPerSecond, Pair, PairSet, Position,
-    ProbeGeometry, Project, ProjectInfo, RawFrame, Scan, ScanMap, ScanPlacement, Seconds,
+    CalibrationRecord, Element, Explain, Hertz, Message, Meters, MetersPerSecond, Pair, PairSet,
+    Position, ProbeGeometry, Project, ProjectInfo, RawFrame, Scan, ScanMap, ScanPlacement, Seconds,
     ThicknessReference, WaveMode,
 };
 use serde::{Deserialize, Serialize};
@@ -59,7 +59,25 @@ pub enum ProjectFileError {
     )]
     NewerFormat { found: u32, supported: u32 },
     #[error("{entry}: {reason}")]
-    Invalid { entry: String, reason: String },
+    Invalid { entry: String, reason: Message },
+}
+
+impl Explain for ProjectFileError {
+    fn english(&self) -> String {
+        match self {
+            Self::Io { path, source } => format!("{}: {}", path.display(), source.english()),
+            Self::Zip(error) => format!("Could not handle the ZIP archive: {error}"),
+            Self::Json { entry, source } => {
+                format!("{entry}: could not interpret the JSON: {source}")
+            }
+            Self::Npy { entry, source } => format!("{entry}: {}", source.english()),
+            Self::NotAProject => "This is not a ConTomo project file.".to_string(),
+            Self::NewerFormat { found, supported } => format!(
+                "The format version {found} of this file is newer than version {supported} known to this program. Update the program."
+            ),
+            Self::Invalid { entry, reason } => format!("{entry}: {}", reason.en),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -195,9 +213,13 @@ fn annotation_to_dto(note: &Annotation) -> AnnotationDto {
 
 fn annotation_from_dto(dto: AnnotationDto, entry: &str) -> Result<Annotation, ProjectFileError> {
     let number = |n: u32| {
-        n.checked_sub(1)
-            .map(|index| index as usize)
-            .ok_or_else(|| invalid(entry, "스캔과 맵의 번호는 1부터다"))
+        n.checked_sub(1).map(|index| index as usize).ok_or_else(|| {
+            invalid(
+                entry,
+                "스캔과 맵의 번호는 1부터다",
+                "scan and map numbers start at 1",
+            )
+        })
     };
     let coordinates: Vec<f64> = match &dto.shape {
         ShapeDto::Point { at_m } => at_m.to_vec(),
@@ -206,7 +228,11 @@ fn annotation_from_dto(dto: AnnotationDto, entry: &str) -> Result<Annotation, Pr
         ShapeDto::Curve { points_m } => points_m.iter().flatten().copied().collect(),
     };
     if coordinates.iter().any(|c| !c.is_finite()) {
-        return Err(invalid(entry, "표식의 좌표가 유한한 수가 아니다"));
+        return Err(invalid(
+            entry,
+            "표식의 좌표가 유한한 수가 아니다",
+            "the annotation coordinates are not finite numbers",
+        ));
     }
     let shape = match dto.shape {
         ShapeDto::Point { at_m } => AnnotationShape::Point(point_from_dto(at_m)),
@@ -218,7 +244,11 @@ fn annotation_from_dto(dto: AnnotationDto, entry: &str) -> Result<Annotation, Pr
         }
         ShapeDto::Curve { points_m } => {
             if points_m.len() < 2 {
-                return Err(invalid(entry, "곡선의 점은 둘 이상이어야 한다"));
+                return Err(invalid(
+                    entry,
+                    "곡선의 점은 둘 이상이어야 한다",
+                    "a curve needs at least two points",
+                ));
             }
             AnnotationShape::Curve(points_m.into_iter().map(point_from_dto).collect())
         }
@@ -242,7 +272,7 @@ fn annotation_from_dto(dto: AnnotationDto, entry: &str) -> Result<Annotation, Pr
             MetersPerSecond::new(dto.placed_with.velocity_m_per_s),
             Seconds::new(dto.placed_with.zero_time_s),
         )
-        .map_err(|e| invalid(entry, e))?,
+        .map_err(|e| invalid_by(entry, &e))?,
     })
 }
 
@@ -269,7 +299,13 @@ fn map_from_dto(dto: MapDto, entry: &str) -> Result<ScanMap, ProjectFileError> {
     for cell in dto.cells {
         cells.push(match cell {
             None => None,
-            Some(0) => return Err(invalid(entry, "스캔 번호는 1부터다")),
+            Some(0) => {
+                return Err(invalid(
+                    entry,
+                    "스캔 번호는 1부터다",
+                    "scan numbers start at 1",
+                ));
+            }
             Some(number) => Some(number as usize - 1),
         });
     }
@@ -281,7 +317,7 @@ fn map_from_dto(dto: MapDto, entry: &str) -> Result<ScanMap, ProjectFileError> {
         dto.rows,
     )
     .and_then(|map| map.with_cells(cells))
-    .map_err(|e| invalid(entry, e))
+    .map_err(|e| invalid_by(entry, &e))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -469,7 +505,7 @@ fn calibration_from_dto(
         Seconds::new(dto.zero_time_s),
         method,
     )
-    .map_err(|e| invalid(entry, e))?;
+    .map_err(|e| invalid_by(entry, &e))?;
     Ok(CalibrationRecord {
         calibration,
         placement: dto.placement.map(|p| ScanPlacement {
@@ -536,7 +572,7 @@ fn scan_from_dto(dto: ScanDto, samples: Vec<i16>, entry: &str) -> Result<Scan, P
         Hertz::new(dto.frame.sample_rate_hz),
         samples,
     )
-    .map_err(|e| invalid(entry, e))?
+    .map_err(|e| invalid_by(entry, &e))?
     .with_trigger_delay(Seconds::new(dto.frame.trigger_delay_s))
     .with_gain_db(dto.frame.gain_db);
 
@@ -569,11 +605,17 @@ fn scan_from_dto(dto: ScanDto, samples: Vec<i16>, entry: &str) -> Result<Scan, P
         wave,
         Hertz::new(dto.geometry.nominal_freq_hz),
     )
-    .map_err(|e| invalid(entry, e))?;
+    .map_err(|e| invalid_by(entry, &e))?;
 
     let calibration = match dto.calibration {
         None => None,
-        Some(0) => return Err(invalid(entry, "교정 번호는 1부터 센다")),
+        Some(0) => {
+            return Err(invalid(
+                entry,
+                "교정 번호는 1부터 센다",
+                "calibration numbers start at 1",
+            ));
+        }
         Some(n) => Some(n as usize - 1),
     };
     Ok(Scan {
@@ -590,10 +632,19 @@ fn scan_from_dto(dto: ScanDto, samples: Vec<i16>, entry: &str) -> Result<Scan, P
     })
 }
 
-fn invalid(entry: &str, reason: impl ToString) -> ProjectFileError {
+/// 항목의 내용이 잘못됐다는 오류. 까닭을 한국어와 영어로 적는다.
+fn invalid(entry: &str, ko: impl Into<String>, en: impl Into<String>) -> ProjectFileError {
     ProjectFileError::Invalid {
         entry: entry.to_owned(),
-        reason: reason.to_string(),
+        reason: Message::new(ko, en),
+    }
+}
+
+/// 항목의 내용이 잘못됐다는 오류. 까닭은 다른 오류의 두 문장이다.
+fn invalid_by(entry: &str, error: &impl Explain) -> ProjectFileError {
+    ProjectFileError::Invalid {
+        entry: entry.to_owned(),
+        reason: Message::of(error),
     }
 }
 
@@ -618,7 +669,7 @@ fn write_archive(
 ) -> Result<(), ProjectFileError> {
     project
         .validate()
-        .map_err(|e| invalid("manifest.json", e))?;
+        .map_err(|e| invalid_by("manifest.json", &e))?;
     let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
     let mut zip = ZipWriter::new(out);
     let zip_io = |source: std::io::Error| ProjectFileError::Io {
@@ -725,7 +776,11 @@ fn read_entry<R: Read + std::io::Seek>(
     entry: &str,
 ) -> Result<Vec<u8>, ProjectFileError> {
     let mut file = zip.by_name(entry).map_err(|e| match e {
-        zip::result::ZipError::FileNotFound => invalid(entry, "파일 안에 이 항목이 없다"),
+        zip::result::ZipError::FileNotFound => invalid(
+            entry,
+            "파일 안에 이 항목이 없다",
+            "this entry is missing from the file",
+        ),
         other => ProjectFileError::Zip(other),
     })?;
     let mut bytes = Vec::with_capacity(file.size() as usize);
@@ -778,16 +833,20 @@ fn scan_from_bytes(meta: &[u8], raw: &[u8], dir: &str) -> Result<Scan, ProjectFi
         source,
     })?;
     if (array.rows, array.cols) != (dto.frame.n_pairs as usize, dto.frame.n_samples as usize) {
+        let (rows, cols) = (array.rows, array.cols);
+        let (pairs, samples) = (dto.frame.n_pairs, dto.frame.n_samples);
         return Err(invalid(
             &raw_entry,
-            format!(
-                "배열이 {} × {}인데 meta.json은 {} × {}이다",
-                array.rows, array.cols, dto.frame.n_pairs, dto.frame.n_samples
-            ),
+            format!("배열이 {rows} × {cols}인데 meta.json은 {pairs} × {samples}이다"),
+            format!("the array is {rows} × {cols}, but meta.json says {pairs} × {samples}"),
         ));
     }
     let npy::NpyData::I16(samples) = array.data else {
-        return Err(invalid(&raw_entry, "원시 파형은 <i2 배열이어야 한다"));
+        return Err(invalid(
+            &raw_entry,
+            "원시 파형은 <i2 배열이어야 한다",
+            "the raw waveforms must be an <i2 array",
+        ));
     };
     scan_from_dto(dto, samples, &meta_entry)
 }
@@ -849,7 +908,7 @@ fn read_archive(input: impl Read + std::io::Seek) -> Result<Project, ProjectFile
     };
     project
         .validate()
-        .map_err(|e| invalid("manifest.json", e))?;
+        .map_err(|e| invalid_by("manifest.json", &e))?;
     Ok(project)
 }
 

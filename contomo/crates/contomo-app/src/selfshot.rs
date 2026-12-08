@@ -158,7 +158,10 @@ impl SelfShot {
             .ok_or_else(|| "그림의 크기가 맞지 않는다".to_owned())
             .and_then(|png| png.save(&self.path).map_err(|e| e.to_string()));
             if let Err(reason) = saved {
-                state.status = Status::Error(format!("{}: {reason}", self.path.display()));
+                state.status = Status::Error(contomo_core::Message::same(format!(
+                    "{}: {reason}",
+                    self.path.display()
+                )));
             }
             if let Some(layout) = self.previous_layout {
                 state.settings.layout = layout;

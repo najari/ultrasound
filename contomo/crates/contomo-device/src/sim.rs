@@ -378,7 +378,7 @@ impl SimDevice {
         self.seq += 1;
         RawFrame::new(seq, pairs.len() as u32, N_SAMPLES, SAMPLE_RATE, samples)
             .map(|frame| frame.with_gain_db(self.params.gain_db))
-            .map_err(|e| DeviceError::Internal(e.to_string()))
+            .map_err(|e| DeviceError::Internal(contomo_core::Message::of(&e)))
     }
 }
 impl Device for SimDevice {

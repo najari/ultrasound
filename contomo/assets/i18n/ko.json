@@ -295,5 +295,16 @@
   "settings.layout": "화면 배치",
   "layout.standard": "표준",
   "layout.large_3d": "3D 크게",
-  "layout.slices": "단면만"
+  "layout.slices": "단면만",
+  "settings.shortcuts": "단축키",
+  "shortcut.space": "Space: 측정 시작과 정지(실시간, 파형 화면)",
+  "shortcut.save": "Ctrl+S: 지금 프레임 저장(실시간 측정)",
+  "shortcut.views": "1, 2, 3, 4: B, C, D, 3D 뷰 고르기(실시간, 분석 화면)",
+  "shortcut.arrows": "화살표: 고른 단면에서 커서를 한 칸씩 옮기고, 3D 뷰는 돌린다. 맵 화면에서는 칸을 옮긴다",
+  "settings.log": "동작 기록",
+  "log.folder": "기록 폴더",
+  "log.none": "기록 파일을 만들지 못해 기록하지 않는다",
+  "log.export": "기록 묶음 내보내기",
+  "log.note": "기록에는 측정 데이터, 프로젝트 정보, 파일의 전체 경로를 넣지 않는다",
+  "layout.hint": "뷰 위의 탭을 끌어 옮기거나 다른 뷰와 탭으로 묶는다. 경계를 끌면 크기가 바뀐다. 배치를 고르면 처음 모양으로 돌아간다"
 }

@@ -408,50 +408,48 @@ pub(super) fn views(ui: &mut egui::Ui, state: &mut AppState, lang: Lang) {
     let pending = state.analysis.pending.clone();
 
     // 실시간 화면과 같은 배치를 쓴다(UI-11)
-    let area = ui.available_rect_before_wrap();
-    let rects = view_rects(state.settings.layout, area, ui.spacing().item_spacing.x);
-    let mut picked: [Option<Pick>; 3] = [None; 3];
-    picked[0] = in_rect(ui, rects.b, |ui| {
+    let picked = tiled_views(ui, state, lang, &mut |ui, focus, size| {
+        let (title, labels, texture, extent, cursor, depth_down, plane) = match focus {
+            ViewFocus::B => (
+                Key::ViewB,
+                (axis_x, axis_z),
+                tex_b,
+                [x, z],
+                (cx, cz),
+                true,
+                Plane::Xz,
+            ),
+            ViewFocus::C => (
+                Key::ViewC,
+                (axis_x, axis_y),
+                tex_c,
+                [x, y],
+                (cx, cy),
+                false,
+                Plane::Xy,
+            ),
+            _ => (
+                Key::ViewD,
+                (axis_y, axis_z),
+                tex_d,
+                [y, z],
+                (cy, cz),
+                true,
+                Plane::Yz,
+            ),
+        };
         plane_view_with(
             ui,
-            tr(lang, Key::ViewB),
-            (axis_x, axis_z),
-            tex_b,
-            [x, z],
-            (cx, cz),
-            true,
-            rects.b.size(),
-            &|plot, sign| overlay(plot, sign, Plane::Xz, &shapes, &pending),
+            tr(lang, title),
+            labels,
+            texture,
+            extent,
+            cursor,
+            depth_down,
+            size,
+            &|plot, sign| overlay(plot, sign, plane, &shapes, &pending),
         )
     });
-    picked[2] = in_rect(ui, rects.d, |ui| {
-        plane_view_with(
-            ui,
-            tr(lang, Key::ViewD),
-            (axis_y, axis_z),
-            tex_d,
-            [y, z],
-            (cy, cz),
-            true,
-            rects.d.size(),
-            &|plot, sign| overlay(plot, sign, Plane::Yz, &shapes, &pending),
-        )
-    });
-    picked[1] = in_rect(ui, rects.c, |ui| {
-        plane_view_with(
-            ui,
-            tr(lang, Key::ViewC),
-            (axis_x, axis_y),
-            tex_c,
-            [x, y],
-            (cx, cy),
-            false,
-            rects.c.size(),
-            &|plot, sign| overlay(plot, sign, Plane::Xy, &shapes, &pending),
-        )
-    });
-    show_3d_in(ui, state, lang, rects.v3d);
-    ui.advance_cursor_after_rect(area);
 
     let before = state.analysis.cursor;
     for (pick, plane) in picked.into_iter().zip([Plane::Xz, Plane::Xy, Plane::Yz]) {

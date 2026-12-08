@@ -5,7 +5,9 @@
 
 use std::path::{Path, PathBuf};
 
-use contomo_core::{Hertz, Meters, ProbeGeometry, RawFrame, Scan, ScanPlacement, WaveMode};
+use contomo_core::{
+    Explain, Hertz, Message, Meters, ProbeGeometry, RawFrame, Scan, ScanPlacement, WaveMode,
+};
 
 use crate::npy;
 
@@ -42,7 +44,43 @@ pub enum ImportError {
     #[error("{path}: 확장자가 csv도 npy도 아니다")]
     UnknownExtension { path: PathBuf },
     #[error("{path}: {reason}")]
-    Invalid { path: PathBuf, reason: String },
+    Invalid { path: PathBuf, reason: Message },
+}
+
+impl Explain for ImportError {
+    fn english(&self) -> String {
+        match self {
+            Self::Io { path, source } => format!("{}: {}", path.display(), source.english()),
+            Self::Npy { path, source } => format!("{}: {}", path.display(), source.english()),
+            Self::BadValue {
+                path,
+                line,
+                column,
+                text,
+            } => format!(
+                "{}: value {column} \"{text}\" on line {line} cannot be converted to a 16-bit integer.",
+                path.display()
+            ),
+            Self::RaggedRow {
+                path,
+                line,
+                found,
+                expected,
+            } => format!(
+                "{}: line {line} has {found} values, but the line before has {expected}.",
+                path.display()
+            ),
+            Self::Empty { path } => format!("{}: there is no data.", path.display()),
+            Self::NotPk266Name { path } => format!(
+                "{}: could not read the Pk266 line number and direction from the file name.",
+                path.display()
+            ),
+            Self::UnknownExtension { path } => {
+                format!("{}: the extension is neither csv nor npy.", path.display())
+            }
+            Self::Invalid { path, reason } => format!("{}: {}", path.display(), reason.en),
+        }
+    }
 }
 
 /// 줄 스캔을 가져올 때 파일이 알려 주지 않는 조건
@@ -69,7 +107,7 @@ fn rows_to_scans(
 ) -> Result<Vec<Scan>, ImportError> {
     let n_samples = u32::try_from(n_samples).map_err(|_| ImportError::Invalid {
         path: path.to_owned(),
-        reason: "표본 수가 너무 많다".to_owned(),
+        reason: Message::new("표본 수가 너무 많다", "there are too many samples"),
     })?;
     let mut scans = Vec::new();
     for (row, samples) in rows.enumerate() {
@@ -81,7 +119,7 @@ fn rows_to_scans(
             RawFrame::new(row as u64, 1, n_samples, layout.sample_rate, samples).map_err(|e| {
                 ImportError::Invalid {
                     path: path.to_owned(),
-                    reason: e.to_string(),
+                    reason: Message::of(&e),
                 }
             })?;
         scans.push(Scan {
@@ -257,6 +295,199 @@ pub mod pk266 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 입출력 크레이트의 모든 오류가 영어 문장을 낸다.
+    #[test]
+    fn nfr_11_every_io_error_has_an_english_sentence() {
+        use contomo_core::{FrameError, has_hangul};
+
+        use crate::mira::MiraError;
+        use crate::npy::NpyError;
+        use crate::project::ProjectFileError;
+        use crate::report::ReportError;
+
+        let path = || PathBuf::from("a/b.csv");
+        let io = || std::io::Error::other("disk full");
+        let json = || serde_json::from_str::<u8>("x").unwrap_err();
+        let npy_errors = || {
+            vec![
+                NpyError::NotNpy,
+                NpyError::UnsupportedVersion(9, 0),
+                NpyError::BadHeader(Message::new("머리말이 너무 길다", "the header is too long")),
+                NpyError::UnsupportedType("<c8".to_owned()),
+                NpyError::FortranOrder,
+                NpyError::UnsupportedRank(3),
+                NpyError::Truncated { rows: 2, cols: 3 },
+                NpyError::NotAnInt16(1.5e9),
+                NpyError::Io(io()),
+            ]
+        };
+        let mut errors: Vec<Box<dyn Explain>> = vec![
+            Box::new(ImportError::Io {
+                path: path(),
+                source: io(),
+            }),
+            Box::new(ImportError::BadValue {
+                path: path(),
+                line: 2,
+                column: 3,
+                text: "abc".to_owned(),
+            }),
+            Box::new(ImportError::RaggedRow {
+                path: path(),
+                line: 4,
+                found: 3,
+                expected: 5,
+            }),
+            Box::new(ImportError::Empty { path: path() }),
+            Box::new(ImportError::NotPk266Name { path: path() }),
+            Box::new(ImportError::UnknownExtension { path: path() }),
+            Box::new(ImportError::Invalid {
+                path: path(),
+                reason: Message::of(&FrameError::Empty),
+            }),
+            Box::new(MiraError::Io {
+                path: path(),
+                source: io(),
+            }),
+            Box::new(MiraError::NotAFolder { path: path() }),
+            Box::new(MiraError::MissingFile { path: path() }),
+            Box::new(MiraError::NoRawData { path: path() }),
+            Box::new(MiraError::NotText { path: path() }),
+            Box::new(MiraError::MissingVersion {
+                path: path(),
+                supported: "1.1".to_owned(),
+            }),
+            Box::new(MiraError::UnsupportedVersion {
+                path: path(),
+                found: "2.0".to_owned(),
+                supported: "1.1".to_owned(),
+            }),
+            Box::new(MiraError::BadParamLine {
+                path: path(),
+                line: 3,
+                text: "loose words".to_owned(),
+            }),
+            Box::new(MiraError::UnexpectedUnit {
+                path: path(),
+                line: 7,
+                name: "velocity".to_owned(),
+                found: "in/mus".to_owned(),
+                expected: "m/s",
+            }),
+            Box::new(MiraError::DuplicateParam {
+                path: path(),
+                line: 8,
+                name: "gain".to_owned(),
+            }),
+            Box::new(MiraError::MissingFrequency { path: path() }),
+            Box::new(MiraError::ConfigJson {
+                path: path(),
+                source: json(),
+            }),
+            Box::new(MiraError::BadRawSize {
+                path: path(),
+                bytes: 12,
+            }),
+            Box::new(MiraError::BadVelocitySize {
+                path: path(),
+                bytes: 12,
+            }),
+            Box::new(MiraError::UnsupportedInstrument {
+                path: path(),
+                waveforms: 120,
+            }),
+            Box::new(MiraError::BadAssumption {
+                reason: Message::new("열 간격 값이 0이다", "the column pitch is 0"),
+            }),
+            Box::new(MiraError::Invalid {
+                path: path(),
+                reason: Message::of(&FrameError::Empty),
+            }),
+            Box::new(ProjectFileError::Io {
+                path: path(),
+                source: io(),
+            }),
+            Box::new(ProjectFileError::Zip(zip::result::ZipError::FileNotFound)),
+            Box::new(ProjectFileError::Json {
+                entry: "manifest.json".to_owned(),
+                source: json(),
+            }),
+            Box::new(ProjectFileError::NotAProject),
+            Box::new(ProjectFileError::NewerFormat {
+                found: 9,
+                supported: 5,
+            }),
+            Box::new(ProjectFileError::Invalid {
+                entry: "scans/0001/raw.npy".to_owned(),
+                reason: Message::new("스캔 번호는 1부터다", "scan numbers start at 1"),
+            }),
+            Box::new(ReportError::Font(Message::new(
+                "글꼴의 단위(unitsPerEm)가 0이다",
+                "the font's unitsPerEm is 0",
+            ))),
+            Box::new(ReportError::FontSubset(Message::same("bad table"))),
+            Box::new(ReportError::Figure {
+                number: 1,
+                title: "B-scan".to_owned(),
+                width: 4,
+                height: 4,
+                len: 3,
+            }),
+            Box::new(ReportError::Page {
+                width_mm: 10.0,
+                height_mm: 10.0,
+                margin_mm: 20.0,
+            }),
+            Box::new(ReportError::Io {
+                path: path(),
+                source: io(),
+            }),
+        ];
+        for expected in ["수", "0 이상의 정수", "true나 false", "글"] {
+            errors.push(Box::new(MiraError::BadParamValue {
+                path: path(),
+                line: 2,
+                name: "gain".to_owned(),
+                value: "x".to_owned(),
+                expected,
+            }));
+        }
+        for error in npy_errors() {
+            errors.push(Box::new(ImportError::Npy {
+                path: path(),
+                source: error,
+            }));
+        }
+        for error in npy_errors() {
+            errors.push(Box::new(ProjectFileError::Npy {
+                entry: "scans/0001/raw.npy".to_owned(),
+                source: error,
+            }));
+        }
+        errors.extend(
+            npy_errors()
+                .into_iter()
+                .map(|error| Box::new(error) as Box<dyn Explain>),
+        );
+        for error in &errors {
+            let english = error.english();
+            assert!(!english.is_empty(), "{error}");
+            assert!(!has_hangul(&english), "{english}");
+        }
+        assert_eq!(
+            ImportError::Empty { path: path() }.to_string(),
+            format!("{}: 데이터가 없다", path().display())
+        );
+        assert_eq!(
+            ProjectFileError::Invalid {
+                entry: "map.json".to_owned(),
+                reason: Message::new("스캔 번호는 1부터다", "scan numbers start at 1"),
+            }
+            .to_string(),
+            "map.json: 스캔 번호는 1부터다"
+        );
+    }
 
     struct TempDir(PathBuf);
 

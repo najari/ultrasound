@@ -81,6 +81,32 @@ pub enum ProjectError {
     DanglingAnnotation { annotation: usize },
 }
 
+impl crate::Explain for ProjectError {
+    fn english(&self) -> String {
+        match self {
+            Self::DanglingCalibration { scan, calibration } => {
+                format!("Scan {scan} refers to calibration {calibration}, which does not exist.")
+            }
+            Self::PairCountMismatch {
+                scan,
+                frame,
+                geometry,
+            } => format!(
+                "The frames of scan {scan} have {frame} pairs, but the array geometry has {geometry}."
+            ),
+            Self::DanglingCell { map, scan } => {
+                format!("A cell of map {map} refers to scan {scan}, which does not exist.")
+            }
+            Self::CellWithoutPlacement { map, scan } => {
+                format!("Scan {scan}, referred to by a cell of map {map}, has no probe placement.")
+            }
+            Self::DanglingAnnotation { annotation } => {
+                format!("Annotation {annotation} refers to a scan or map that does not exist.")
+            }
+        }
+    }
+}
+
 /// 프로젝트
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Project {
@@ -144,6 +170,80 @@ mod tests {
     use super::*;
     use crate::geometry::WaveMode;
     use crate::units::{Hertz, MetersPerSecond, Seconds};
+
+    /// 핵심 크레이트의 모든 오류가 영어 문장을 낸다.
+    #[test]
+    fn nfr_11_every_core_error_has_an_english_sentence() {
+        use crate::geometry::GeometryError;
+        use crate::{CalibrationError, Explain, FrameError, MapError, VolumeError, has_hangul};
+
+        let errors: Vec<Box<dyn Explain>> = vec![
+            Box::new(CalibrationError::VelocityOutOfRange(5000.0)),
+            Box::new(CalibrationError::ZeroTimeOutOfRange(2000.0)),
+            Box::new(CalibrationError::BadReferenceThickness),
+            Box::new(CalibrationError::DegenerateReferences),
+            Box::new(CalibrationError::EchoBeforeZeroTime),
+            Box::new(FrameError::Empty),
+            Box::new(FrameError::LengthMismatch {
+                pairs: 2,
+                samples: 3,
+                expected: 6,
+                actual: 5,
+            }),
+            Box::new(FrameError::BadSampleRate(0.0)),
+            Box::new(GeometryError::TooFewElements),
+            Box::new(GeometryError::PairOutOfRange {
+                tx: 1,
+                rx: 9,
+                elements: 4,
+            }),
+            Box::new(GeometryError::NoPairs),
+            Box::new(MapError::Empty),
+            Box::new(MapError::TooLarge {
+                cols: 999,
+                rows: 1,
+                max: 64,
+            }),
+            Box::new(MapError::BadStep(-1.0)),
+            Box::new(MapError::CellCount {
+                expected: 4,
+                actual: 3,
+            }),
+            Box::new(MapError::NoSuchCell { col: 5, row: 6 }),
+            Box::new(ProjectError::DanglingCalibration {
+                scan: 0,
+                calibration: 3,
+            }),
+            Box::new(ProjectError::PairCountMismatch {
+                scan: 0,
+                frame: 2,
+                geometry: 3,
+            }),
+            Box::new(ProjectError::DanglingCell { map: 0, scan: 4 }),
+            Box::new(ProjectError::CellWithoutPlacement { map: 0, scan: 1 }),
+            Box::new(ProjectError::DanglingAnnotation { annotation: 2 }),
+            Box::new(VolumeError::EmptyGrid),
+            Box::new(VolumeError::BadVoxel(0.0)),
+            Box::new(VolumeError::LengthMismatch {
+                expected: 8,
+                actual: 7,
+            }),
+        ];
+        for error in &errors {
+            let english = error.english();
+            assert!(!english.is_empty(), "{error}");
+            assert!(!has_hangul(&english), "{english}");
+            assert!(has_hangul(&error.to_string()), "{error}");
+        }
+        assert_eq!(
+            MapError::NoSuchCell { col: 5, row: 6 }.to_string(),
+            "격자에 (5, 6) 칸은 없다"
+        );
+        assert_eq!(
+            MapError::NoSuchCell { col: 5, row: 6 }.english(),
+            "The grid has no cell (5, 6)."
+        );
+    }
 
     fn scan(calibration: Option<usize>, n_pairs: u32) -> Scan {
         Scan {

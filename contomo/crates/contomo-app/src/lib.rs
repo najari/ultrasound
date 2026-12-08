@@ -7,6 +7,7 @@
 
 mod selfshot;
 
+pub mod activity;
 pub mod engine;
 pub mod export;
 pub mod fonts;
@@ -27,11 +28,15 @@ use contomo_render::view3d::{
 use eframe::egui;
 use eframe::egui_wgpu::{self, wgpu};
 
+use contomo_core::Message;
+
 use crate::engine::{Command, EngineHandle};
 use crate::state::{Action, AppState, Settings, Status};
 
 /// 설정을 저장하는 이름
 const SETTINGS_KEY: &str = "settings";
+/// 뷰 배치를 저장하는 이름(UI-11)
+const VIEWS_KEY: &str = "views";
 
 /// 3D 뷰를 그리는 쪽(UI-07). eframe의 GPU 장치에서 화면 밖 텍스처에 그리고, 그 텍스처를
 /// egui에 등록해 화면이 그림으로 띄우게 한다.
@@ -63,17 +68,23 @@ pub struct ContomoApp {
     captured: Captured,
     /// 다른 스레드에서 한 내보내기와 보고서 만들기의 결과: 쓴 자리 또는 실패한 까닭
     finished: (Sender<Finished>, Receiver<Finished>),
+    /// GPU의 이름과 백엔드. 기록 묶음에 적는다.
+    gpu_name: Option<String>,
 }
 
 /// 다른 스레드에서 한 일의 결과: 쓴 자리와 경고, 또는 실패한 까닭
-type Finished = Result<(PathBuf, Option<String>), String>;
+type Finished = Result<(PathBuf, Option<Message>), Message>;
 
 /// 화면을 받는 콜백과 앱이 함께 쥐는 자리
 type Captured = Arc<std::sync::Mutex<Vec<(Arc<egui::ColorImage>, f32, state::CaptureRequest)>>>;
 
 impl ContomoApp {
-    /// `open`은 시작하자마자 열 파일이다.
-    pub fn new(cc: &eframe::CreationContext<'_>, open: Option<PathBuf>) -> Result<Self, String> {
+    /// `open`은 시작하자마자 열 파일이다. `log_dir`은 동작 기록을 남기는 폴더다.
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        open: Option<PathBuf>,
+        log_dir: Option<PathBuf>,
+    ) -> Result<Self, String> {
         let settings: Settings = cc
             .storage
             .and_then(|storage| eframe::get_value(storage, SETTINGS_KEY))
@@ -92,6 +103,26 @@ impl ContomoApp {
         let engine = engine::spawn_with(options, move || wake.request_repaint())
             .map_err(|e| format!("처리 스레드를 만들지 못했다: {e}"))?;
         let mut state = AppState::new(settings, font);
+        state.log_dir = log_dir;
+        // 끌어 바꾼 배치를 되살린다. 뷰가 빠졌거나 다른 배치의 것이면 처음 모양을 쓴다.
+        if let Some(views) = cc
+            .storage
+            .and_then(|storage| eframe::get_value::<ui::tiles::ViewTree>(storage, VIEWS_KEY))
+            .filter(|views| ui::tiles::is_complete(views, settings.layout))
+        {
+            state.views = views;
+        }
+        let gpu_name = cc.wgpu_render_state.as_ref().map(|render_state| {
+            let info = render_state.adapter.get_info();
+            format!("{} ({:?}, {})", info.name, info.backend, info.driver)
+        });
+        tracing::info!(
+            "시작: ConTomo {} · {} {} · GPU {}",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            gpu_name.as_deref().unwrap_or("없음")
+        );
         let gpu3d = cc.wgpu_render_state.clone().map(|render_state| Gpu3d {
             renderer: VolumeRenderer::new(&render_state.device, &render_state.queue),
             render_state,
@@ -109,6 +140,7 @@ impl ContomoApp {
             shot: selfshot::SelfShot::from_env(),
             captured: Captured::default(),
             finished: channel(),
+            gpu_name,
         };
         if let Some(path) = open {
             app.send(Command::Open(path));
@@ -118,7 +150,10 @@ impl ContomoApp {
 
     fn send(&mut self, command: Command) {
         if self.engine.commands.send(command).is_err() {
-            self.state.status = Status::Error("처리 스레드가 끝났다".to_owned());
+            self.state.status = Status::Error(Message::new(
+                "처리 스레드가 끝났다. 프로그램을 다시 실행한다",
+                "The processing thread has stopped. Restart the program",
+            ));
         }
     }
 
@@ -173,7 +208,7 @@ impl ContomoApp {
         };
         if gpu.uploaded != Some(shown.key()) {
             if let Err(reason) = gpu.renderer.upload_volume(shown.volume()) {
-                state.status = Status::Error(reason.to_string());
+                state.status = Status::Error(Message::of(&reason));
                 return;
             }
             gpu.uploaded = Some(shown.key());
@@ -313,8 +348,8 @@ impl ContomoApp {
                         .save_file()?;
                     let text =
                         export::thickness_csv(&grid, &map, coverage.as_deref().map(Vec::as_slice));
-                    let written =
-                        std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()));
+                    let written = std::fs::write(&path, text)
+                        .map_err(|e| Message::prefixed(path.display(), &Message::of(&e)));
                     Some(written.map(|()| (path, None)))
                 });
             }
@@ -358,7 +393,23 @@ impl ContomoApp {
                 .add_filter("PDF", &["pdf"])
                 .set_file_name(name)
                 .save_file()?;
-            Some(export::write_report(&report, &path, lang))
+            Some(export::write_report(&report, &path))
+        });
+    }
+
+    /// 기록 묶음(ZIP)을 내보낸다. 자리를 묻고 쓰는 일은 다른 스레드에서 한다.
+    fn export_log(&self, ctx: &egui::Context) {
+        let Some(dir) = self.state.log_dir.clone() else {
+            return;
+        };
+        let system = activity::system_text(self.gpu_name.as_deref(), &self.state.settings);
+        tracing::info!("기록 묶음을 내보낸다");
+        self.in_background(ctx, move || {
+            let path = rfd::FileDialog::new()
+                .add_filter("ZIP", &["zip"])
+                .set_file_name("contomo-log.zip")
+                .save_file()?;
+            Some(activity::write_bundle(&dir, &path, &system).map(|()| (path, None)))
         });
     }
 
@@ -399,7 +450,7 @@ impl eframe::App for ContomoApp {
             self.state.status = match done {
                 Ok((path, None)) => Status::Saved(path),
                 Ok((path, Some(warning))) => {
-                    Status::Error(format!("{warning}: {}", path.display()))
+                    Status::Error(warning.then(&Message::same(path.display().to_string())))
                 }
                 Err(reason) => Status::Error(reason),
             };
@@ -424,17 +475,22 @@ impl eframe::App for ContomoApp {
                 Action::Capture(request) => self.capture(ui.ctx(), *request),
                 Action::PickReport => self.make_report(ui.ctx()),
                 Action::Export(kind) => self.export(ui.ctx(), kind),
+                Action::ExportLog => self.export_log(ui.ctx()),
             }
         }
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, SETTINGS_KEY, &self.state.settings);
+        eframe::set_value(storage, VIEWS_KEY, &self.state.views);
     }
 }
 
 /// 창을 띄운다. `open`은 시작하자마자 열 파일이다.
 pub fn run(open: Option<PathBuf>) -> eframe::Result {
+    // 기록 파일을 만들지 못해도 프로그램은 돈다. 설정 화면에 기록하지 않는다고 나온다.
+    let dir = activity::default_dir();
+    let log_dir = activity::start(&dir).ok().map(|()| dir);
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("ConTomo")
@@ -452,9 +508,14 @@ pub fn run(open: Option<PathBuf>) -> eframe::Result {
             descriptor
         });
     }
-    eframe::run_native(
+    let result = eframe::run_native(
         "contomo",
         options,
-        Box::new(move |cc| Ok(Box::new(ContomoApp::new(cc, open)?))),
-    )
+        Box::new(move |cc| Ok(Box::new(ContomoApp::new(cc, open, log_dir)?))),
+    );
+    match &result {
+        Ok(()) => tracing::info!("끝"),
+        Err(e) => tracing::error!("창을 띄우지 못했다: {}", activity::scrub(&e.to_string())),
+    }
+    result
 }

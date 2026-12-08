@@ -246,7 +246,7 @@ fn ui_06_acquisition_outside_the_device_range_is_refused() {
     else {
         unreachable!();
     };
-    assert!(reason.contains("아날로그 이득"), "{reason}");
+    assert!(reason.ko.contains("아날로그 이득"), "{reason}");
     // 범위 안의 조건은 받는다
     send(Command::SetAcquisition(AcquisitionParams {
         gain_db: 46.0,

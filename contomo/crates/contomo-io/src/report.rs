@@ -19,6 +19,8 @@ use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use contomo_core::{Explain, Message};
+
 mod layout;
 mod pdf;
 mod text;
@@ -107,9 +109,9 @@ pub struct RenderedReport {
 #[derive(Debug, thiserror::Error)]
 pub enum ReportError {
     #[error("보고서 글꼴을 읽지 못했다: {0}")]
-    Font(String),
+    Font(Message),
     #[error("보고서 글꼴에서 쓴 글자를 골라내지 못했다: {0}")]
-    FontSubset(String),
+    FontSubset(Message),
     #[error(
         "그림 {number}번 \"{title}\": 크기 {width}×{height}와 자료 길이 {len}바이트가 맞지 않는다"
     )]
@@ -132,6 +134,35 @@ pub enum ReportError {
         path: PathBuf,
         source: std::io::Error,
     },
+}
+
+impl Explain for ReportError {
+    fn english(&self) -> String {
+        match self {
+            Self::Font(reason) => format!("Could not read the report font: {}", reason.en),
+            Self::FontSubset(reason) => format!(
+                "Could not extract the used characters from the report font: {}",
+                reason.en
+            ),
+            Self::Figure {
+                number,
+                title,
+                width,
+                height,
+                len,
+            } => format!(
+                "Figure {number} \"{title}\": the size {width}×{height} does not match the data length of {len} bytes."
+            ),
+            Self::Page {
+                width_mm,
+                height_mm,
+                margin_mm,
+            } => format!(
+                "There is no room for content on a {width_mm}×{height_mm} mm page with {margin_mm} mm margins."
+            ),
+            Self::Io { path, source } => format!("{}: {}", path.display(), source.english()),
+        }
+    }
 }
 
 /// 보고서를 PDF로 만든다. 글꼴에 없던 글자를 함께 돌려준다.

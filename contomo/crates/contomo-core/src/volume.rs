@@ -15,6 +15,18 @@ pub enum VolumeError {
     LengthMismatch { expected: usize, actual: usize },
 }
 
+impl crate::Explain for VolumeError {
+    fn english(&self) -> String {
+        match self {
+            Self::EmptyGrid => "The grid size cannot be 0.".to_string(),
+            Self::BadVoxel(size) => format!("The voxel size {size} m cannot be used."),
+            Self::LengthMismatch { expected, actual } => {
+                format!("There are {actual} voxels, but the grid has {expected}.")
+            }
+        }
+    }
+}
+
 /// 재구성 격자. X가 배열의 긴 방향, Y가 짧은 방향, Z가 깊이다.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VolumeGrid {

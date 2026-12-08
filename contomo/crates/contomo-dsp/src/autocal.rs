@@ -6,8 +6,8 @@
 //! 교정값을 내지 않는다.
 
 use contomo_core::{
-    AnalyticFrame, Calibration, CalibrationError, CalibrationMethod, Meters, MetersPerSecond,
-    ProbeGeometry, Seconds,
+    AnalyticFrame, Calibration, CalibrationError, CalibrationMethod, Explain, Meters,
+    MetersPerSecond, ProbeGeometry, Seconds,
 };
 
 /// 자동 교정의 조건
@@ -57,6 +57,27 @@ pub enum AutoCalError {
     },
     #[error(transparent)]
     OutOfRange(#[from] CalibrationError),
+}
+
+impl Explain for AutoCalError {
+    fn english(&self) -> String {
+        match self {
+            Self::PairCountMismatch { frame, geometry } => {
+                format!("The frame has {frame} pairs, but the array geometry has {geometry}.")
+            }
+            Self::TooFewSpacings { found, needed } => format!(
+                "Only {found} distinct pair spacings were found. Automatic calibration needs {needed}."
+            ),
+            Self::ResidualTooLarge {
+                residual_us,
+                limit_us,
+                ..
+            } => format!(
+                "The direct-wave arrival times deviate from a straight line by {residual_us:.1} µs (limit {limit_us:.1} µs). There may be a surface crack or poor contact."
+            ),
+            Self::OutOfRange(error) => error.english(),
+        }
+    }
 }
 
 /// 포락선에서 직접파의 도달 시각을 찾는다. 탐색 구간의 첫 번째 큰 봉우리다.
@@ -187,6 +208,79 @@ mod tests {
 
     const FS: f64 = 1.0e6;
     const N: usize = 1024;
+
+    /// 신호 처리 크레이트의 모든 오류가 영어 문장을 낸다.
+    #[test]
+    fn nfr_11_every_dsp_error_has_an_english_sentence() {
+        use contomo_core::{FrameError, VolumeError, has_hangul};
+
+        use crate::array::ArrayError;
+        use crate::preprocess::PreprocessError;
+
+        let fit = SurfaceWaveFit {
+            velocity: MetersPerSecond::new(3000.0),
+            zero_time: Seconds::new(0.0),
+            residual: Seconds::new(5.0e-6),
+            pairs_used: 10,
+        };
+        let preprocess = [
+            PreprocessError::EmptySignal,
+            PreprocessError::BadBand {
+                low: 10.0,
+                high: 9.0e6,
+                nyquist: 5.0e5,
+            },
+            PreprocessError::BadOrder,
+            PreprocessError::BadMute,
+            PreprocessError::LengthMismatch {
+                expected: 4,
+                actual: 3,
+            },
+        ];
+        let mut errors: Vec<Box<dyn Explain>> = Vec::new();
+        for error in preprocess {
+            errors.push(Box::new(error));
+            errors.push(Box::new(ArrayError::Preprocess(error)));
+        }
+        errors.extend([
+            Box::new(ArrayError::Frame(FrameError::Empty)) as Box<dyn Explain>,
+            Box::new(ArrayError::Volume(VolumeError::EmptyGrid)),
+            Box::new(ArrayError::PairCountMismatch {
+                frame: 2,
+                geometry: 3,
+            }),
+            Box::new(AutoCalError::PairCountMismatch {
+                frame: 2,
+                geometry: 3,
+            }),
+            Box::new(AutoCalError::TooFewSpacings {
+                found: 1,
+                needed: 3,
+            }),
+            Box::new(AutoCalError::ResidualTooLarge {
+                residual_us: 5.0,
+                limit_us: 3.0,
+                fit,
+            }),
+            Box::new(AutoCalError::OutOfRange(
+                CalibrationError::VelocityOutOfRange(9000.0),
+            )),
+        ]);
+        for error in &errors {
+            let english = error.english();
+            assert!(!english.is_empty(), "{error}");
+            assert!(!has_hangul(&english), "{english}");
+            assert!(has_hangul(&error.to_string()), "{error}");
+        }
+        let error = AutoCalError::TooFewSpacings {
+            found: 1,
+            needed: 3,
+        };
+        assert_eq!(
+            error.to_string(),
+            "간격이 서로 다른 쌍이 1가지뿐이다. 자동 교정에는 3가지가 필요하다"
+        );
+    }
 
     fn matrix() -> ProbeGeometry {
         let pitch = Meters::from_mm(30.0);

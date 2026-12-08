@@ -10,7 +10,9 @@
 //!
 //! 계산은 CPU에서 한다. 칸 하나가 64만 복셀이어서 넣는 데 드는 시간이 재구성보다 짧다.
 
-use contomo_core::{Meters, Position, ScanMap, ScanPlacement, Volume, VolumeError, VolumeGrid};
+use contomo_core::{
+    Explain, Meters, Position, ScanMap, ScanPlacement, Volume, VolumeError, VolumeGrid,
+};
 
 /// 합성 볼륨의 복셀 수 상한. 복셀마다 4바이트를 쥐므로 512 MB다.
 pub const MAX_MAP_VOXELS: usize = 128_000_000;
@@ -38,6 +40,23 @@ pub enum MapVolumeError {
     VoxelMismatch { cell: f64, map: f64 },
     #[error(transparent)]
     Grid(#[from] VolumeError),
+}
+
+impl Explain for MapVolumeError {
+    fn english(&self) -> String {
+        match self {
+            Self::TooLarge { voxels, max } => format!(
+                "The map volume has {voxels} voxels, more than the limit of {max}. Make the voxels larger or the grid smaller."
+            ),
+            Self::DepthMismatch => {
+                "The cell volume and the map volume have different depth grids.".to_string()
+            }
+            Self::VoxelMismatch { cell, map } => {
+                format!("The cell voxels are {cell} m, but the map volume voxels are {map} m.")
+            }
+            Self::Grid(error) => error.english(),
+        }
+    }
 }
 
 /// 합성 중인 맵 볼륨
@@ -261,6 +280,49 @@ impl MapVolume {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 재구성 크레이트의 모든 오류가 영어 문장을 낸다.
+    #[test]
+    fn nfr_11_every_recon_error_has_an_english_sentence() {
+        use contomo_core::{Message, has_hangul};
+
+        use crate::GpuError;
+
+        let errors: Vec<Box<dyn Explain>> = vec![
+            Box::new(MapVolumeError::TooLarge {
+                voxels: 200_000_000,
+                max: MAX_MAP_VOXELS,
+            }),
+            Box::new(MapVolumeError::DepthMismatch),
+            Box::new(MapVolumeError::VoxelMismatch {
+                cell: 0.01,
+                map: 0.02,
+            }),
+            Box::new(MapVolumeError::Grid(VolumeError::EmptyGrid)),
+            Box::new(GpuError::NoAdapter("no adapter".to_owned())),
+            Box::new(GpuError::NoDevice("no device".to_owned())),
+            Box::new(GpuError::PairCountMismatch {
+                frame: 2,
+                geometry: 3,
+            }),
+            Box::new(GpuError::GridTooLarge { limit: 2048 }),
+            Box::new(GpuError::Failed(Message::new(
+                "자원을 만들지 못했다",
+                "could not create the resources",
+            ))),
+            Box::new(GpuError::Failed(Message::of(&VolumeError::BadVoxel(0.0)))),
+        ];
+        for error in &errors {
+            let english = error.english();
+            assert!(!english.is_empty(), "{error}");
+            assert!(!has_hangul(&english), "{english}");
+            assert!(has_hangul(&error.to_string()), "{error}");
+        }
+        assert_eq!(
+            GpuError::Failed(Message::new("자원을 만들지 못했다", "x")).to_string(),
+            "GPU 작업이 실패했다: 자원을 만들지 못했다"
+        );
+    }
 
     fn mm(value: f64) -> Meters {
         Meters::from_mm(value)

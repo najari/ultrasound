@@ -15,13 +15,16 @@ use crate::engine::{Backend, Command, LinkState};
 use crate::i18n::{Key, Lang, tr};
 use crate::slices::{Colormap, Smoothing};
 use crate::state::{
-    Action, AppState, Density, DeviceKind, FontSource, LengthUnit, Status, Tab, ViewLayout,
+    Action, AppState, Density, DeviceKind, FontSource, LengthUnit, Status, Tab, ViewFocus,
+    ViewLayout,
 };
 use crate::storage::DiskState;
 
 mod analysis;
+mod keys;
 mod map;
 mod report;
+pub mod tiles;
 mod view3d;
 
 pub use report::{View, conditions, default_title, document};
@@ -77,6 +80,7 @@ pub fn apply_density(ctx: &egui::Context, density: Density) {
 /// 화면 전체를 그린다.
 pub fn draw(ui: &mut egui::Ui, state: &mut AppState) {
     apply_density(ui.ctx(), state.settings.density);
+    keys::handle(ui.ctx(), state);
     let lang = state.settings.lang;
 
     egui::Panel::top("tabs").show(ui, |ui| tabs(ui, state, lang));
@@ -294,7 +298,11 @@ fn status(ui: &mut egui::Ui, state: &AppState, lang: Lang) {
             Status::Error(reason) => {
                 ui.colored_label(
                     ui.visuals().error_fg_color,
-                    format!("{}: {reason}", tr(lang, Key::StatusError)),
+                    format!(
+                        "{}: {}",
+                        tr(lang, Key::StatusError),
+                        reason.pick(lang == Lang::En)
+                    ),
                 );
             }
         }
@@ -306,6 +314,7 @@ fn status(ui: &mut egui::Ui, state: &AppState, lang: Lang) {
         // 자동 교정이 실패해 앞의 값을 쓰고 있다(CAL-03)
         if let Some(reason) = &state.calibration_warning {
             ui.separator();
+            let reason = reason.pick(lang == Lang::En);
             ui.colored_label(warn, format!("{}: {reason}", tr(lang, Key::CalWarning)));
         }
         // GPU를 쓸 수 없어 CPU로 계산하고 있다(PRC-06)
@@ -1189,85 +1198,44 @@ fn plane_view_with(
     picked
 }
 
-/// 실시간 화면의 뷰 영역: B, D, C 단면과 연동 커서(UI-05)
-/// 단면 셋과 3D 뷰의 자리(UI-11)
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct ViewRects {
-    pub b: egui::Rect,
-    pub d: egui::Rect,
-    pub c: egui::Rect,
-    /// 3D 뷰. 단면만 보는 배치에서는 없다.
-    pub v3d: Option<egui::Rect>,
-}
-
-/// 배치에 따라 `area`를 나눈다. `gap`은 뷰 사이의 간격이다.
-pub(crate) fn view_rects(layout: ViewLayout, area: egui::Rect, gap: f32) -> ViewRects {
-    let (w, h) = (area.width(), area.height());
-    let at = |x: f32, y: f32, width: f32, height: f32| {
-        egui::Rect::from_min_size(
-            area.min + egui::vec2(x, y),
-            egui::vec2(width.max(1.0), height.max(1.0)),
-        )
-    };
-    match layout {
-        ViewLayout::Standard => {
-            let [wb, wd, wr] = [0.36, 0.22, 0.42].map(|share| (w - 2.0 * gap) * share);
-            let right = wb + wd + 2.0 * gap;
-            let upper = (h - gap) * 0.40;
-            ViewRects {
-                b: at(0.0, 0.0, wb, h),
-                d: at(wb + gap, 0.0, wd, h),
-                c: at(right, 0.0, wr, upper),
-                v3d: Some(at(right, upper + gap, wr, h - gap - upper)),
-            }
-        }
-        ViewLayout::Large3d => {
-            // B와 D는 깊이 방향으로 길어서 오른쪽 칸의 위에 나란히 두고, C를 그 아래에 둔다
-            let left = (w - gap) * 0.55;
-            let right = w - gap - left;
-            let x = left + gap;
-            let upper = (h - gap) * 0.62;
-            let wb = (right - gap) * 0.6;
-            ViewRects {
-                b: at(x, 0.0, wb, upper),
-                d: at(x + wb + gap, 0.0, right - gap - wb, upper),
-                c: at(x, upper + gap, right, h - gap - upper),
-                v3d: Some(at(0.0, 0.0, left, h)),
-            }
-        }
-        ViewLayout::SlicesOnly => {
-            let [wb, wd, wc] = [0.40, 0.25, 0.35].map(|share| (w - 2.0 * gap) * share);
-            ViewRects {
-                b: at(0.0, 0.0, wb, h),
-                d: at(wb + gap, 0.0, wd, h),
-                c: at(wb + wd + 2.0 * gap, 0.0, wc, h),
-                v3d: None,
-            }
-        }
-    }
-}
-
-/// `rect` 안에 그린다.
-pub(crate) fn in_rect<R>(
-    ui: &mut egui::Ui,
-    rect: egui::Rect,
-    add: impl FnOnce(&mut egui::Ui) -> R,
-) -> R {
-    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), add)
-        .inner
-}
-
-/// 3D 뷰를 `rect`에 그린다. 자리가 없으면 3D를 그리지 않게 한다.
-pub(crate) fn show_3d_in(
+/// 단면 셋과 3D 뷰를 배치대로 그린다(UI-11). `slice`가 단면 하나(B, C, D)를 받은 자리의
+/// 크기로 그리고 고른 자리를 돌려준다. 돌려주는 것은 B, C, D 순서다. 누른 단면은 키보드가
+/// 움직일 뷰가 되고, 고른 뷰에는 테가 둘린다.
+pub(crate) fn tiled_views<P>(
     ui: &mut egui::Ui,
     state: &mut AppState,
     lang: Lang,
-    rect: Option<egui::Rect>,
-) {
-    match rect {
-        Some(rect) => in_rect(ui, rect, |ui| view3d::show(ui, state, lang, rect.size())),
-        None => state.view3d.wanted = [0, 0],
+    slice: &mut dyn FnMut(&mut egui::Ui, ViewFocus, egui::Vec2) -> Option<P>,
+) -> [Option<P>; 3] {
+    let mut tree = std::mem::replace(&mut state.views, tiles::ViewTree::empty(tiles::tree_id()));
+    let mut picked: [Option<P>; 3] = [None, None, None];
+    let rects = tiles::show(ui, &mut tree, &mut |ui, focus| {
+        let size = ui.available_size();
+        match focus {
+            ViewFocus::View3d => view3d::show(ui, state, lang, size),
+            ViewFocus::B => picked[0] = slice(ui, focus, size),
+            ViewFocus::C => picked[1] = slice(ui, focus, size),
+            ViewFocus::D => picked[2] = slice(ui, focus, size),
+        }
+    });
+    state.views = tree;
+    // 3D 뷰가 배치에 없거나 다른 탭 뒤에 있으면 그리지 않는다
+    if rects.of(ViewFocus::View3d).is_none() {
+        state.view3d.wanted = [0, 0];
     }
+    for (index, focus) in [ViewFocus::B, ViewFocus::C, ViewFocus::D]
+        .into_iter()
+        .enumerate()
+    {
+        if picked[index].is_some() && state.focus != focus {
+            state.focus = focus;
+            keys::release_focus(ui.ctx());
+        }
+    }
+    if let Some(rect) = rects.of(state.focus) {
+        keys::outline(ui, rect);
+    }
+    picked
 }
 
 fn live_views(ui: &mut egui::Ui, state: &mut AppState, lang: Lang) {
@@ -1318,47 +1286,23 @@ fn live_views(ui: &mut egui::Ui, state: &mut AppState, lang: Lang) {
     let axis_y = tr(lang, Key::AxisY);
     let axis_z = tr(lang, Key::AxisDepth);
 
-    let area = ui.available_rect_before_wrap();
-    let rects = view_rects(state.settings.layout, area, ui.spacing().item_spacing.x);
-    let mut picked: [Option<(f64, f64)>; 3] = [None; 3];
-    picked[0] = in_rect(ui, rects.b, |ui| {
+    let picked = tiled_views(ui, state, lang, &mut |ui, focus, size| {
+        let (title, labels, texture, extent, cursor, depth_down) = match focus {
+            ViewFocus::B => (Key::ViewB, (axis_x, axis_z), tex_b, [x, z], (cx, cz), true),
+            ViewFocus::C => (Key::ViewC, (axis_x, axis_y), tex_c, [x, y], (cx, cy), false),
+            _ => (Key::ViewD, (axis_y, axis_z), tex_d, [y, z], (cy, cz), true),
+        };
         plane_view(
             ui,
-            tr(lang, Key::ViewB),
-            (axis_x, axis_z),
-            tex_b,
-            [x, z],
-            (cx, cz),
-            true,
-            rects.b.size(),
+            tr(lang, title),
+            labels,
+            texture,
+            extent,
+            cursor,
+            depth_down,
+            size,
         )
     });
-    picked[2] = in_rect(ui, rects.d, |ui| {
-        plane_view(
-            ui,
-            tr(lang, Key::ViewD),
-            (axis_y, axis_z),
-            tex_d,
-            [y, z],
-            (cy, cz),
-            true,
-            rects.d.size(),
-        )
-    });
-    picked[1] = in_rect(ui, rects.c, |ui| {
-        plane_view(
-            ui,
-            tr(lang, Key::ViewC),
-            (axis_x, axis_y),
-            tex_c,
-            [x, y],
-            (cx, cy),
-            false,
-            rects.c.size(),
-        )
-    });
-    show_3d_in(ui, state, lang, rects.v3d);
-    ui.advance_cursor_after_rect(area);
 
     // 한 뷰에서 고른 두 좌표로 커서를 옮긴다. 나머지 한 좌표는 그대로 둔다.
     let mut target = at;
@@ -1662,6 +1606,7 @@ fn settings(ui: &mut egui::Ui, state: &mut AppState, lang: Lang) {
 
     // 실시간과 분석 화면의 뷰 배치(UI-11). 다시 실행해도 남는다.
     section(ui, tr(lang, Key::SetLayout));
+    let layout = state.settings.layout;
     radio(
         ui,
         &mut state.settings.layout,
@@ -1671,6 +1616,21 @@ fn settings(ui: &mut egui::Ui, state: &mut AppState, lang: Lang) {
             (ViewLayout::SlicesOnly, tr(lang, Key::LayoutSlices)),
         ],
     );
+    // 고르면 그 배치의 처음 모양으로 돌아간다. 끌어 바꾼 배치는 버린다.
+    if state.settings.layout != layout {
+        state.views = tiles::preset(state.settings.layout);
+    }
+    ui.small(tr(lang, Key::LayoutHint));
+
+    section(ui, tr(lang, Key::SetShortcuts));
+    for key in [
+        Key::ShortcutSpace,
+        Key::ShortcutSave,
+        Key::ShortcutViews,
+        Key::ShortcutArrows,
+    ] {
+        ui.label(tr(lang, key));
+    }
 
     section(ui, tr(lang, Key::SetFont));
     let font = match &state.font {
@@ -1679,4 +1639,18 @@ fn settings(ui: &mut egui::Ui, state: &mut AppState, lang: Lang) {
         FontSource::Missing => tr(lang, Key::FontMissing).to_owned(),
     };
     ui.label(font);
+
+    section(ui, tr(lang, Key::SetLog));
+    match &state.log_dir {
+        Some(dir) => {
+            value_row(ui, tr(lang, Key::LogFolder), &dir.display().to_string());
+            ui.small(tr(lang, Key::LogNote));
+            if ui.button(tr(lang, Key::LogExport)).clicked() {
+                state.outbox.push(Action::ExportLog);
+            }
+        }
+        None => {
+            ui.label(tr(lang, Key::LogNone));
+        }
+    }
 }

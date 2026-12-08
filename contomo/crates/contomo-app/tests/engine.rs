@@ -340,7 +340,7 @@ fn engine_reports_failures_instead_of_stopping() {
     else {
         unreachable!();
     };
-    assert!(reason.contains(".contomo"), "{reason}");
+    assert!(reason.ko.contains(".contomo"), "{reason}");
 
     send(Command::Save(dir.0.join("빈.contomo")));
     wait_for(&engine, |e| matches!(e, Event::Failed(_)));

@@ -6,6 +6,8 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 use contomo_core::RawFrame;
+// 두 언어 문장. 이 모듈의 `Message`는 프로토콜 메시지다.
+use contomo_core::Message as Text;
 
 use crate::protocol::{
     FrameAssembler, Message, NackCode, ProtocolError, Reply, Request, WavePacket, WireParams,
@@ -30,7 +32,7 @@ pub struct LinkStats {
 }
 
 fn disconnected(e: std::io::Error) -> DeviceError {
-    DeviceError::Disconnected(e.to_string())
+    DeviceError::Disconnected(Text::of(&e))
 }
 
 /// 장치가 있는 곳
@@ -78,7 +80,10 @@ impl Endpoint {
     fn open(&self) -> Result<Link, DeviceError> {
         match self {
             Self::Tcp(addr) => {
-                let mut last = DeviceError::Disconnected(format!("주소 {addr}를 찾지 못했다"));
+                let mut last = DeviceError::Disconnected(Text::new(
+                    format!("주소 {addr}를 찾지 못했다"),
+                    format!("could not find the address {addr}"),
+                ));
                 for target in addr.to_socket_addrs().map_err(disconnected)? {
                     match TcpStream::connect_timeout(&target, CONNECT_TIMEOUT) {
                         Ok(stream) => {
@@ -95,7 +100,7 @@ impl Endpoint {
             }
             Self::Serial { port, baud } => {
                 let opened = SerialLink::open(port, *baud)
-                    .map_err(|e| DeviceError::Disconnected(format!("{port}: {e}")))?;
+                    .map_err(|e| DeviceError::Disconnected(Text::prefixed(port, &Text::of(&e))))?;
                 let mut link = Link::new(Box::new(opened), Framing::Cobs);
                 // 받는 쪽 버퍼에 남은 반쪽 메시지를 끊는다(protocol.md 2절)
                 link.transport.send(&[0]).map_err(disconnected)?;
@@ -134,7 +139,7 @@ impl Link {
 
     fn send(&mut self, request: &Request) -> Result<(), DeviceError> {
         let bytes = frame(self.framing, &Message::Request(request.clone()))
-            .map_err(|e| DeviceError::Protocol(e.to_string()))?;
+            .map_err(|e| DeviceError::Protocol(Text::of(&e)))?;
         self.transport.send(&bytes).map_err(disconnected)
     }
 
@@ -150,7 +155,7 @@ impl Link {
                 // TCP에서 길이가 깨지면 메시지의 경계를 다시 찾을 수 없다. 직렬은 다음
                 // 0x00부터 다시 읽는다.
                 Err(e @ ProtocolError::BadLength(_)) if self.framing == Framing::Length => {
-                    return Err(DeviceError::Disconnected(e.to_string()));
+                    return Err(DeviceError::Disconnected(Text::of(&e)));
                 }
                 Err(_) => continue,
             }
@@ -160,7 +165,10 @@ impl Link {
             }
             match self.transport.read_for(&mut self.buffer, remaining) {
                 Ok(0) => {
-                    return Err(DeviceError::Disconnected("장치가 연결을 닫았다".to_owned()));
+                    return Err(DeviceError::Disconnected(Text::new(
+                        "장치가 연결을 닫았다",
+                        "the device closed the connection",
+                    )));
                 }
                 Ok(n) => self.decoder.push(&self.buffer[..n]),
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
@@ -236,7 +244,7 @@ impl LinkDevice {
                 Some(Message::Reply(Reply::Info(info))) => {
                     return info
                         .into_device_info()
-                        .map_err(|e| DeviceError::Protocol(e.to_string()));
+                        .map_err(|e| DeviceError::Protocol(Text::of(&e)));
                 }
                 Some(_) => {}
                 None => return Err(DeviceError::Timeout),
@@ -300,8 +308,9 @@ impl LinkDevice {
             Reply::Nack(NackCode::Busy) => Err(DeviceError::Refused("수집 중에는 할 수 없다")),
             Reply::Nack(NackCode::Hardware) => Err(DeviceError::Refused("하드웨어 오류")),
             Reply::Nack(NackCode::Unsupported) => Err(DeviceError::Refused("모르는 요청")),
-            other => Err(DeviceError::Protocol(format!(
-                "Ack를 기다렸는데 {other:?}가 왔다"
+            other => Err(DeviceError::Protocol(Text::new(
+                format!("Ack를 기다렸는데 {other:?}가 왔다"),
+                format!("expected Ack but received {other:?}"),
             ))),
         }
     }
@@ -311,16 +320,18 @@ impl LinkDevice {
     /// 다시 연결한 장치의 배열 기하나 표본 수가 앞의 것과 다르면 거부한다.
     pub fn reconnect(&mut self) -> Result<(), DeviceError> {
         let Some(endpoint) = &self.endpoint else {
-            return Err(DeviceError::Disconnected(
-                "다시 연결할 곳을 모른다".to_owned(),
-            ));
+            return Err(DeviceError::Disconnected(Text::new(
+                "다시 연결할 곳을 모른다",
+                "there is no address to reconnect to",
+            )));
         };
         let mut link = endpoint.open()?;
         let info = Self::ask_info(&mut link)?;
         if info.geometry != self.info.geometry || info.n_samples != self.info.n_samples {
-            return Err(DeviceError::Protocol(
-                "다시 연결한 장치가 앞의 장치와 다르다".to_owned(),
-            ));
+            return Err(DeviceError::Protocol(Text::new(
+                "다시 연결한 장치가 앞의 장치와 다르다",
+                "the reconnected device differs from the previous one",
+            )));
         }
         self.rejected_before += self.link.decoder.rejected();
         self.link = link;
@@ -340,7 +351,10 @@ impl LinkDevice {
 
     /// `attempts`번까지 다시 연결해 본다. 성공하면 몇 번째에 됐는지 돌려준다(DEV-06).
     pub fn recover(&mut self, attempts: u32, wait: Duration) -> Result<u32, DeviceError> {
-        let mut last = DeviceError::Disconnected("다시 연결하지 않았다".to_owned());
+        let mut last = DeviceError::Disconnected(Text::new(
+            "다시 연결하지 않았다",
+            "no reconnection was attempted",
+        ));
         for attempt in 1..=attempts {
             std::thread::sleep(wait);
             match self.reconnect() {
@@ -403,8 +417,9 @@ impl Device for LinkDevice {
     fn health(&mut self) -> Result<Health, DeviceError> {
         match self.request(&Request::GetHealth)? {
             Reply::Health(health) => Ok(health.into()),
-            other => Err(DeviceError::Protocol(format!(
-                "Health를 기다렸는데 {other:?}가 왔다"
+            other => Err(DeviceError::Protocol(Text::new(
+                format!("Health를 기다렸는데 {other:?}가 왔다"),
+                format!("expected Health but received {other:?}"),
             ))),
         }
     }

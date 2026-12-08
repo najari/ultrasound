@@ -19,6 +19,23 @@ pub enum FrameError {
     BadSampleRate(f64),
 }
 
+impl crate::Explain for FrameError {
+    fn english(&self) -> String {
+        match self {
+            Self::Empty => "The number of pairs and samples cannot be 0.".to_string(),
+            Self::LengthMismatch {
+                pairs,
+                samples,
+                expected,
+                actual,
+            } => format!(
+                "There are {actual} samples, but there should be {pairs} pairs × {samples} samples = {expected}."
+            ),
+            Self::BadSampleRate(rate) => format!("The sampling rate {rate} Hz cannot be used."),
+        }
+    }
+}
+
 /// 원시 프레임. 파형은 `[쌍, 표본]` 순서의 16 bit 정수다.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RawFrame {

@@ -16,7 +16,7 @@ pub mod transport;
 
 use std::time::Duration;
 
-use contomo_core::{Hertz, Meters, ProbeGeometry, RawFrame, Seconds};
+use contomo_core::{Explain, Hertz, Message, Meters, ProbeGeometry, RawFrame, Seconds};
 
 pub use link::{Endpoint, LinkDevice, LinkStats};
 pub use replay::ReplayDevice;
@@ -182,13 +182,83 @@ pub enum DeviceError {
     #[error("{0}이(가) 장치가 받는 범위를 벗어난다")]
     OutOfRange(&'static str),
     #[error("장치 안에서 오류가 났다: {0}")]
-    Internal(String),
+    Internal(Message),
     #[error("장치와의 연결이 끊겼다: {0}")]
-    Disconnected(String),
+    Disconnected(Message),
     #[error("장치가 보낸 내용을 해석하지 못했다: {0}")]
-    Protocol(String),
+    Protocol(Message),
     #[error("장치가 요청을 거절했다: {0}")]
     Refused(&'static str),
+}
+
+/// `Unsupported`, `OutOfRange`, `Refused`에 넣는 한국어 이름과 그 영어.
+///
+/// 이 세 갈래는 `&'static str` 하나를 받으므로 영어를 여기서 찾는다. 표에 없는 이름이면
+/// 이름을 뺀 영어 문장을 쓴다.
+const NAMES: &[(&str, &str)] = &[
+    ("동작 주파수", "operating frequency"),
+    ("송신 반주기 수", "number of transmit half-cycles"),
+    ("아날로그 이득", "analog gain"),
+    ("시간이득보정 기울기", "TGC slope"),
+    ("시간이득보정 지연", "TGC delay"),
+    ("평균 횟수", "number of averages"),
+    ("깊이 범위", "depth range"),
+    ("수집 조건", "acquisition settings"),
+    (
+        "저장한 데이터의 수집 조건",
+        "the acquisition settings of recorded data",
+    ),
+    ("한 프레임 측정", "single-frame measurement"),
+    ("수집 중에는 할 수 없다", "not possible during acquisition"),
+    ("하드웨어 오류", "hardware error"),
+    ("모르는 요청", "unknown request"),
+];
+
+/// 한국어 이름의 영어. 표에 없으면 `None`이다.
+fn english_name(korean: &str) -> Option<&'static str> {
+    NAMES
+        .iter()
+        .find(|(ko, _)| *ko == korean)
+        .map(|(_, en)| *en)
+}
+
+impl Explain for DeviceError {
+    fn english(&self) -> String {
+        match self {
+            Self::NotStarted => "Acquisition has not been started.".to_string(),
+            Self::Timeout => "No frame arrived within the set time.".to_string(),
+            Self::EndOfData => "There are no more frames to play back.".to_string(),
+            Self::Empty => "There are no frames.".to_string(),
+            Self::MixedShapes { index } => {
+                format!("Frame {index} has a different size from the first frame.")
+            }
+            Self::PairCountMismatch { frame, geometry } => {
+                format!("The frame has {frame} pairs, but the array geometry has {geometry}.")
+            }
+            Self::Unsupported(name) => match english_name(name) {
+                Some(name) => format!("This device cannot change {name}."),
+                None => "This device cannot change this setting.".to_string(),
+            },
+            Self::BadRate(rate) => format!("The playback rate {rate} cannot be used."),
+            Self::OutOfRange(name) => match english_name(name) {
+                Some(name) => format!("Outside the range the device accepts: {name}."),
+                None => "A setting is outside the range the device accepts.".to_string(),
+            },
+            Self::Internal(reason) => {
+                format!("An error occurred inside the device: {}", reason.en)
+            }
+            Self::Disconnected(reason) => {
+                format!("The connection to the device was lost: {}", reason.en)
+            }
+            Self::Protocol(reason) => {
+                format!("Could not interpret what the device sent: {}", reason.en)
+            }
+            Self::Refused(reason) => match english_name(reason) {
+                Some(reason) => format!("The device refused the request: {reason}."),
+                None => "The device refused the request.".to_string(),
+            },
+        }
+    }
 }
 
 /// 데이터 원천. 실제 장치, 시뮬레이터, 파일 재생이 같은 인터페이스를 쓴다.
@@ -202,4 +272,77 @@ pub trait Device: Send {
     fn next_frame(&mut self, timeout: Duration) -> Result<RawFrame, DeviceError>;
     /// 배터리, 온도
     fn health(&mut self) -> Result<Health, DeviceError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use contomo_core::{FrameError, has_hangul};
+
+    use super::*;
+    use crate::protocol::ProtocolError;
+
+    /// 장치 크레이트의 모든 오류가 영어 문장을 낸다.
+    #[test]
+    fn nfr_11_every_device_error_has_an_english_sentence() {
+        let mut errors: Vec<Box<dyn Explain>> = vec![
+            Box::new(DeviceError::NotStarted),
+            Box::new(DeviceError::Timeout),
+            Box::new(DeviceError::EndOfData),
+            Box::new(DeviceError::Empty),
+            Box::new(DeviceError::MixedShapes { index: 3 }),
+            Box::new(DeviceError::PairCountMismatch {
+                frame: 2,
+                geometry: 3,
+            }),
+            Box::new(DeviceError::Unsupported("모르는 이름")),
+            Box::new(DeviceError::BadRate("-1".to_owned())),
+            Box::new(DeviceError::OutOfRange("모르는 이름")),
+            Box::new(DeviceError::Internal(Message::of(&FrameError::Empty))),
+            Box::new(DeviceError::Disconnected(Message::of(
+                &std::io::Error::other("x"),
+            ))),
+            Box::new(DeviceError::Disconnected(Message::new(
+                "장치가 연결을 닫았다",
+                "the device closed the connection",
+            ))),
+            Box::new(DeviceError::Protocol(Message::of(&ProtocolError::BadCrc))),
+            Box::new(DeviceError::Refused("모르는 이름")),
+            Box::new(ProtocolError::BadCrc),
+            Box::new(ProtocolError::BadMagic),
+            Box::new(ProtocolError::BadLength(9)),
+            Box::new(ProtocolError::Malformed(Message::same("unexpected end"))),
+            Box::new(ProtocolError::Malformed(Message::new(
+                "COBS 틀이 깨졌다",
+                "the COBS frame is broken",
+            ))),
+            Box::new(ProtocolError::VersionMismatch {
+                found: 2,
+                supported: 1,
+            }),
+            Box::new(ProtocolError::UnexpectedPacket(Message::new(
+                "송신 소자 9는 없다",
+                "there is no transmit element 9",
+            ))),
+        ];
+        // 표에 있는 이름은 모두 영어가 있다
+        for (name, _) in NAMES {
+            errors.push(Box::new(DeviceError::Unsupported(name)));
+            errors.push(Box::new(DeviceError::OutOfRange(name)));
+            errors.push(Box::new(DeviceError::Refused(name)));
+        }
+        for error in &errors {
+            let english = error.english();
+            assert!(!english.is_empty(), "{error}");
+            assert!(!has_hangul(&english), "{english}");
+            assert!(has_hangul(&error.to_string()), "{error}");
+        }
+        assert_eq!(
+            DeviceError::OutOfRange("깊이 범위").to_string(),
+            "깊이 범위이(가) 장치가 받는 범위를 벗어난다"
+        );
+        assert_eq!(
+            DeviceError::OutOfRange("깊이 범위").english(),
+            "Outside the range the device accepts: depth range."
+        );
+    }
 }

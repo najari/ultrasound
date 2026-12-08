@@ -143,7 +143,9 @@ fn dev_04_a_tcp_device_drives_the_live_screen() {
         .send(Command::Connect("127.0.0.1:1".to_owned()))
         .unwrap();
     let seen = wait_for(&engine, |e| matches!(e, Event::Failed(_)));
-    assert!(matches!(seen.last(), Some(Event::Failed(reason)) if reason.contains("127.0.0.1:1")));
+    assert!(
+        matches!(seen.last(), Some(Event::Failed(reason)) if reason.ko.contains("127.0.0.1:1"))
+    );
 }
 
 #[test]
@@ -416,7 +418,7 @@ fn nfr_06_saving_is_warned_about_and_then_blocked_as_the_disk_fills() {
         } else {
             // 저장을 막고 연속 저장을 끈다. 이유와 할 일을 알린다.
             assert!(
-                matches!(seen.last(), Some(Event::Failed(reason)) if reason.contains("100 MB"))
+                matches!(seen.last(), Some(Event::Failed(reason)) if reason.ko.contains("100 MB"))
             );
             assert!(seen.contains(&Event::Recording(false)));
             assert_eq!(sessions(&dir.0.join("work")), 0);

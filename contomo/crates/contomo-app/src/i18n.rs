@@ -336,6 +336,17 @@ keys! {
     LayoutStandard => "layout.standard",
     LayoutLarge3d => "layout.large_3d",
     LayoutSlices => "layout.slices",
+    SetShortcuts => "settings.shortcuts",
+    ShortcutSpace => "shortcut.space",
+    ShortcutSave => "shortcut.save",
+    ShortcutViews => "shortcut.views",
+    ShortcutArrows => "shortcut.arrows",
+    SetLog => "settings.log",
+    LogFolder => "log.folder",
+    LogNone => "log.none",
+    LogExport => "log.export",
+    LogNote => "log.note",
+    LayoutHint => "layout.hint",
 }
 
 struct Table {
